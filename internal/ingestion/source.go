@@ -16,8 +16,8 @@ type RawRecord struct {
 // It guarantees support for both historical backfilling and real-time streaming.
 type DataSource interface {
 	// FetchBatch retrieves a chunk of historical records for initial sync.
-	// It relies on dynamic mapping guided by the YAML manifest.
-	FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastID int, limit int) ([]map[string]any, error)
+	// It accepts lastCursor as any (int, int64, string, or UUID) to support arbitrary primary key contracts.
+	FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastCursor any, limit int) ([]map[string]any, error)
 
 	// Watch starts the real-time event listener (e.g., LISTEN/NOTIFY or CDC).
 	Watch(ctx context.Context, events chan<- RawRecord) error
@@ -30,4 +30,10 @@ type DataSource interface {
 // their real-time listener is fully active and confirmed subscribed to the stream.
 type ReadyNotifier interface {
 	Ready() <-chan struct{}
+}
+
+// ReconnectionNotifier is an optional interface implemented by DataSources to signal when
+// the connection was re-established after a transient disconnection, enabling reconciliation.
+type ReconnectionNotifier interface {
+	Reconnected() <-chan struct{}
 }

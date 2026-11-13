@@ -226,4 +226,60 @@ However, an in-depth semantic audit identified **critical architectural misalign
 * **Root Cause:** Go standard library `net/http@go1.26.10` contained a header race condition in `http.MaxBytesReader` causing server crashes under concurrent load (GO-2026-6859).
 * **Remediation Implemented:** Upgraded Go baseline from `1.26.10` to patched `1.26.11` across `go.mod`, `Dockerfile` (`ENV GOTOOLCHAIN=go1.26.11`), and expanded the test suite with `TestMCPServer_ConcurrentMaxBytesReaderRace` to validate concurrent high-volume requests under race detection.
 
+---
+
+## 🛡️ Round 4 Hardening: Real-Time Resilience, Universal PKs, Multi-Source Ingestion & In-Text PII Redaction
+
+### 28. Real-Time Streaming Resilience, Retry Backoff & Dead-Letter Reconciliation Loop (JB-01)
+* **Target Components:** `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Finding:** In real-time streaming, temporary embedder or database outages logged errors and discarded records, causing permanent index drift for mutable updates and deletes.
+* **Remediation Implemented:**
+  1. Added a 3-attempt synchronous retry loop with exponential backoff on `processRecord`.
+  2. Implemented a thread-safe in-memory dead-letter queue (`failedQueue`) that enqueues any records that fail after 3 attempts.
+  3. Created an asynchronous background reconciliation loop (`reconciliationLoop`) running periodically and on demand (`TriggerReconciliation`), continuously draining failed records until convergence.
+  4. Added `ReconnectionNotifier` interface hooks on data source adapters to trigger immediate reconciliation passes upon database reconnection.
+  5. Validated convergence with `TestPipeline_RealTimeReconciliation_JB01`.
+
+### 29. Typed Sentinel `ErrRecordNotFound` & Tombstone Row Iteration Integrity (JB-02)
+* **Target Components:** `internal/ingestion/postgres_adapter.go`, `internal/ingestion/pipeline_test.go`
+* **Finding:** When `rows.Next()` returned false, `fetchRecordDynamic` returned an un-typed error without checking `rows.Err()`. Transient network disconnects, timeouts, or query iteration errors could be misidentified as record absence, causing `Watch` to emit false tombstones and delete valid DuckDB vectors.
+* **Remediation Implemented:**
+  1. Introduced typed sentinel error `var ErrRecordNotFound = errors.New("record not found")`.
+  2. Verified `rows.Err()` before returning `ErrRecordNotFound` and after row scanning.
+  3. Updated `Watch` to strictly check `errors.Is(err, ErrRecordNotFound)` before emitting a tombstone record (`IsDeleted: true`). Transient query errors now log and skip without purging vector data.
+  4. Validated with `TestPostgresAdapter_TombstoneIntegrity_JB02`.
+
+### 30. Arbitrary Primary Key Columns & Universal Cursor Types (UUID, String, Numeric) (JB-03)
+* **Target Components:** `internal/config/manifest.go`, `internal/engine/duckdb.go`, `internal/ingestion/postgres_adapter.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Finding:** Manifest allowed specifying custom primary keys, but ingestion pipeline assumed integer PKs named `"id"`, breaking backfill cursor comparisons and dynamic fetching for tables using UUID or string primary keys (e.g. `ticket_uuid UUID`).
+* **Remediation Implemented:**
+  1. Added `GetPrimaryKeyColumn()`, `GetPrimaryKeyType()`, and `IsPrimaryKeyNumeric()` on `SourceDef` with fail-closed boot-time validation of supported PK types (`integer`, `bigint`, `serial`, `uuid`, `varchar`, `text`).
+  2. Extended DuckDB checkpoint store with `GetStringCheckpoint` and `SetStringCheckpoint` to persist arbitrary string/UUID cursors alongside numeric checkpoints.
+  3. Updated `FetchBatch` signature to accept `lastCursor any` and dynamically handle numeric vs string/UUID continuation queries.
+  4. Updated `PostgresAdapter` to dynamically query `WHERE %s = $1` using the configured PK column and map the PK value to unified DuckDB `id`.
+  5. Updated `processRecord` to dynamically resolve the primary key column and populate `finalRecord["id"]` from `record.ID` or `safeMap[pkColName]`.
+  6. Validated with `TestPipeline_UUIDPrimaryKey_JB03`.
+
+### 31. Concurrent Multi-Source Ingestion Pipeline Orchestration (JB-04)
+* **Target Components:** `cmd/jaguarbase/main.go`, `internal/ingestion/factory.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Finding:** `AutoMigrate` migrated all sources declared in `manifest.Sources`, but `main.go` only instantiated an ingestion pipeline for `manifest.Sources[0]`, leaving subsequent declared tables unpopulated.
+* **Remediation Implemented:**
+  1. Added `NewAdapterForSource(dsn, srcDef)` and `NewPipelineForSource(adapter, duckDB, manifest, srcDef, embedder, processor)`.
+  2. Updated `main.go` Phase 4 to loop over all declared sources in `manifest.Sources` and start an independent, concurrent ingestion pipeline for each source.
+  3. Each source pipeline maintains dedicated isolated checkpoint keys (`backfill_checkpoint_<tableName>`), its own real-time listener, and independent dead-letter reconciliation.
+  4. Validated with `TestPipeline_MultiSource_JB04`.
+
+### 32. In-Text Multi-Pattern PII Redaction Before Local/Remote Vector Embeddings (JB-05)
+* **Target Components:** `internal/dynamic/processor.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Finding:** Column-level governance rules tokenized designated columns (e.g. `customer_cpf`), but unstructured free-text columns configured as `untrusted_input` or standard content could contain embedded PII (CPF, email, credit card, phone) that leaked in plaintext to local/remote LLM embedders.
+* **Remediation Implemented:**
+  1. Implemented `dynamic.SanitizeEntitiesInText(text)` using zero-allocation regex patterns for formatted/unformatted CPFs, RFC-5322 emails, Visa/Mastercard/Amex credit cards, and international/national phone numbers.
+  2. Integrated `dynamic.SanitizeEntitiesInText` into `processRecord` immediately before calling `embedder.Generate`, ensuring no vectorizer ever receives raw PII.
+  3. Added `pii_mask` governance directive in `dynamic.ProcessRow`.
+  4. Validated with `TestPipeline_InTextPIIRedaction_JB05` ensuring inline CPFs, emails, and cards are redacted with `[CPF_REDACTED]`, `[EMAIL_REDACTED]`, and `[CARD_REDACTED]`.
+
+### 33. Fail-Closed Security Audit Pipeline Hardening
+* **Target Components:** `audit.sh`
+* **Remediation Implemented:** Added `set -eo pipefail` to ensure any pipeline step in Trivy, GoSec, or Govulncheck that encounters a failure terminates immediately with a non-zero exit code.
+
 

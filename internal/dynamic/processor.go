@@ -4,9 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
 )
+
+var (
+	cpfRegex        = regexp.MustCompile(`\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b`)
+	emailRegex      = regexp.MustCompile(`\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b`)
+	creditCardRegex = regexp.MustCompile(`\b(?:\d{4}[-\s]?){3}\d{4}\b`)
+	phoneRegex      = regexp.MustCompile(`\b(?:\+?55\s?)?(?:\(?\d{2}\)?\s?)?(?:9\s?\d{4}[-\s]?\d{4}|\d{4}[-\s]?\d{4})\b`)
+)
+
+// SanitizeEntitiesInText scans arbitrary free-text and redacts sensitive PII entities (CPF, email, phone, credit card)
+// ensuring sensitive entities never reach external embedders or LLMs unmasked (JB-05).
+func SanitizeEntitiesInText(text string) string {
+	if text == "" {
+		return text
+	}
+	text = cpfRegex.ReplaceAllString(text, "[CPF_REDACTED]")
+	text = emailRegex.ReplaceAllString(text, "[EMAIL_REDACTED]")
+	text = creditCardRegex.ReplaceAllString(text, "[CARD_REDACTED]")
+	text = phoneRegex.ReplaceAllString(text, "[PHONE_REDACTED]")
+	return text
+}
 
 // VaultProvider defines the contract for any PII tokenization backend (e.g., Redis).
 type VaultProvider interface {
@@ -85,6 +106,18 @@ func (p *Processor) ProcessRow(ctx context.Context, row map[string]any, schema [
 				isTainted = true
 			}
 			safeRow[colDef.Column] = val // Keep original, but flag the entire row as tainted
+
+		case "pii_mask":
+			var strVal string
+			switch v := val.(type) {
+			case string:
+				strVal = v
+			case []byte:
+				strVal = string(v)
+			default:
+				strVal = fmt.Sprintf("%v", v)
+			}
+			safeRow[colDef.Column] = SanitizeEntitiesInText(strVal)
 
 		case "none", "":
 			safeRow[colDef.Column] = val

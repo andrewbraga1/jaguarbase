@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andrewbraga1/jaguarbase/internal/ai"
@@ -24,21 +24,37 @@ func sanitizeLog(val string) string {
 // Pipeline orchestrates the agnostic flow of data from raw sources to the vector engine,
 // enforcing Zero-Trust governance (PII masking, taint checking) at the edge.
 type Pipeline struct {
-	source    DataSource
-	duckDB    *engine.DuckDBEngine
-	manifest  *config.Manifest
-	embedder  ai.Embedder
-	processor *dynamic.Processor
+	source      DataSource
+	duckDB      *engine.DuckDBEngine
+	manifest    *config.Manifest
+	sourceDef   config.SourceDef
+	embedder    ai.Embedder
+	processor   *dynamic.Processor
+	failedMu    sync.Mutex
+	failedQueue []RawRecord
+	reconcileCh chan struct{}
 }
 
-// NewPipeline initializes the agnostic ingestion worker.
+// NewPipeline initializes the agnostic ingestion worker using the first source in manifest.
 func NewPipeline(source DataSource, duckDB *engine.DuckDBEngine, manifest *config.Manifest, embedder ai.Embedder, processor *dynamic.Processor) *Pipeline {
+	var srcDef config.SourceDef
+	if manifest != nil && len(manifest.Sources) > 0 {
+		srcDef = manifest.Sources[0]
+	}
+	return NewPipelineForSource(source, duckDB, manifest, srcDef, embedder, processor)
+}
+
+// NewPipelineForSource initializes an agnostic ingestion worker bound to a specific table SourceDef (JB-04).
+func NewPipelineForSource(source DataSource, duckDB *engine.DuckDBEngine, manifest *config.Manifest, srcDef config.SourceDef, embedder ai.Embedder, processor *dynamic.Processor) *Pipeline {
 	return &Pipeline{
-		source:    source,
-		duckDB:    duckDB,
-		manifest:  manifest,
-		embedder:  embedder,
-		processor: processor,
+		source:      source,
+		duckDB:      duckDB,
+		manifest:    manifest,
+		sourceDef:   srcDef,
+		embedder:    embedder,
+		processor:   processor,
+		failedQueue: make([]RawRecord, 0),
+		reconcileCh: make(chan struct{}, 10),
 	}
 }
 
@@ -46,25 +62,29 @@ func NewPipeline(source DataSource, duckDB *engine.DuckDBEngine, manifest *confi
 // It starts the real-time event watcher first to avoid event loss during backfill,
 // runs the historical backfill, and processes incoming events with idempotent upsert.
 func (p *Pipeline) Start(ctx context.Context) {
-	log.Println("🔄 Starting Agnostic Ingestion Pipeline...")
+	tableName := p.sourceDef.Table
+	if tableName == "" && p.manifest != nil && len(p.manifest.Sources) > 0 {
+		tableName = p.manifest.Sources[0].Table
+	}
+	log.Printf("🔄 Starting Agnostic Ingestion Pipeline for table '%s'...", sanitizeLog(tableName))
 
 	// 1. PHASE 1: Start Real-Time Watcher immediately to eliminate event loss window
 	events := make(chan RawRecord, 2048)
 
 	go func() {
 		if err := p.source.Watch(ctx, events); err != nil {
-			log.Printf("❌ [Ingestion Source Error]: Real-time watch failed: %v", err)
+			log.Printf("❌ [Ingestion Source Error]: Real-time watch failed on table '%s': %v", sanitizeLog(tableName), err)
 		}
 	}()
 
 	// Wait for watcher readiness if the source supports ReadyNotifier to eliminate race window
 	if readySource, ok := p.source.(ReadyNotifier); ok {
-		log.Println("⏳ Waiting for data source watcher to become ready...")
+		log.Printf("⏳ Waiting for data source watcher on table '%s' to become ready...", sanitizeLog(tableName))
 		select {
 		case <-readySource.Ready():
-			log.Println("✅ Data source watcher is actively listening.")
+			log.Printf("✅ Data source watcher on table '%s' is actively listening.", sanitizeLog(tableName))
 		case <-time.After(5 * time.Second):
-			log.Println("⚠️ Data source watcher readiness timed out after 5s; proceeding with backfill.")
+			log.Printf("⚠️ Data source watcher readiness on table '%s' timed out after 5s; proceeding with backfill.", sanitizeLog(tableName))
 		case <-ctx.Done():
 			return
 		}
@@ -72,24 +92,123 @@ func (p *Pipeline) Start(ctx context.Context) {
 
 	// 2. PHASE 2: Historical Backfill (Carga Inicial)
 	if err := p.performBackfill(ctx); err != nil {
-		log.Printf("⚠️ [Ingestion Warning]: Backfill encountered an error: %v", err)
+		log.Printf("⚠️ [Ingestion Warning]: Backfill encountered an error on table '%s': %v", sanitizeLog(tableName), err)
 	}
 
-	// 3. PHASE 3: Real-Time Event Ingestion
-	log.Println("📡 Switching to Real-Time Streaming mode...")
+	// 3. PHASE 3: Background Reconciliation Worker (JB-01: auto-recovery from transient failures)
+	go p.reconciliationLoop(ctx)
+
+	// If source supports reconnection notification, trigger immediate reconciliation upon reconnect
+	if reconSource, ok := p.source.(ReconnectionNotifier); ok {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-reconSource.Reconnected():
+					log.Printf("🔄 [Reconciliation] Reconnection detected on table '%s'. Triggering convergence pass...", sanitizeLog(tableName))
+					p.TriggerReconciliation()
+				}
+			}
+		}()
+	}
+
+	// 4. PHASE 4: Real-Time Event Ingestion with Retry and Dead-Letter Queue
+	log.Printf("📡 Switching to Real-Time Streaming mode for table '%s'...", sanitizeLog(tableName))
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("🛑 Stopping Ingestion Pipeline gracefully.")
+			log.Printf("🛑 Stopping Ingestion Pipeline for table '%s' gracefully.", sanitizeLog(tableName))
 			if err := p.source.Close(); err != nil {
-				log.Printf("⚠️ Error closing ingestion source: %v", err)
+				log.Printf("⚠️ Error closing ingestion source on table '%s': %v", sanitizeLog(tableName), err)
 			}
 			return
 		case record := <-events:
-			if err := p.processRecord(ctx, record); err != nil {
-				log.Printf("❌ [Real-time Ingestion Error]: Failed to process record %s: %v", sanitizeLog(record.ID), err)
+			// Ensure record is tagged with correct table name
+			if record.Table == "" {
+				record.Table = tableName
+			}
+
+			// In-memory retry with backoff for transient failures (JB-01)
+			var procErr error
+			for attempt := 1; attempt <= 3; attempt++ {
+				procErr = p.processRecord(ctx, record)
+				if procErr == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Duration(attempt*50) * time.Millisecond):
+				}
+			}
+
+			if procErr != nil {
+				log.Printf("⚠️ [Real-time Ingestion Warning]: Failed to process record %s after 3 retries: %v. Enqueueing for background reconciliation.", sanitizeLog(record.ID), procErr)
+				p.enqueueFailed(record)
 			}
 		}
+	}
+}
+
+// enqueueFailed safely registers a failed record for background reconciliation.
+func (p *Pipeline) enqueueFailed(record RawRecord) {
+	p.failedMu.Lock()
+	defer p.failedMu.Unlock()
+	p.failedQueue = append(p.failedQueue, record)
+}
+
+// TriggerReconciliation triggers an immediate pass of the reconciliation loop.
+func (p *Pipeline) TriggerReconciliation() {
+	select {
+	case p.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+// reconciliationLoop continuously retries any failed real-time records to ensure index convergence (JB-01).
+func (p *Pipeline) reconciliationLoop(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.drainFailedQueue(ctx)
+		case <-p.reconcileCh:
+			p.drainFailedQueue(ctx)
+		}
+	}
+}
+
+// drainFailedQueue processes and retries pending failed records until convergence.
+func (p *Pipeline) drainFailedQueue(ctx context.Context) {
+	p.failedMu.Lock()
+	if len(p.failedQueue) == 0 {
+		p.failedMu.Unlock()
+		return
+	}
+	pending := make([]RawRecord, len(p.failedQueue))
+	copy(pending, p.failedQueue)
+	p.failedQueue = p.failedQueue[:0]
+	p.failedMu.Unlock()
+
+	var stillFailed []RawRecord
+	for _, record := range pending {
+		if err := p.processRecord(ctx, record); err != nil {
+			log.Printf("⚠️ [Reconciliation Retry] Record %s still failing: %v", sanitizeLog(record.ID), err)
+			stillFailed = append(stillFailed, record)
+		} else {
+			log.Printf("✅ [Reconciliation Success] Record %s successfully converged into vector cache.", sanitizeLog(record.ID))
+		}
+	}
+
+	if len(stillFailed) > 0 {
+		p.failedMu.Lock()
+		p.failedQueue = append(p.failedQueue, stillFailed...)
+		p.failedMu.Unlock()
 	}
 }
 
@@ -97,26 +216,27 @@ func (p *Pipeline) Start(ctx context.Context) {
 func (p *Pipeline) performBackfill(ctx context.Context) error {
 	log.Println("🕰️ Initiating Historical Data Sync (Backfill)...")
 
-	// Get configuration for the primary target table
-	if len(p.manifest.Sources) == 0 {
-		return fmt.Errorf("no sources defined in manifest")
+	// Resolve configuration for target table (JB-04)
+	srcConfig := p.sourceDef
+	if srcConfig.Table == "" {
+		if p.manifest == nil || len(p.manifest.Sources) == 0 {
+			return fmt.Errorf("no sources defined in manifest")
+		}
+		srcConfig = p.manifest.Sources[0]
 	}
-	srcConfig := p.manifest.Sources[0]
+
 	tableName := srcConfig.Table
 	contentCol := srcConfig.ContentColumn
 	if contentCol == "" {
-		contentCol = "content" // Fallback default if not specified
+		contentCol = "content"
 	}
-	// Identify primary key and all columns required
-	var pkColumn string
+
+	// Identify primary key and all columns required (JB-03)
+	pkColumn := srcConfig.GetPrimaryKeyColumn()
 	var allColumns []string
 	for _, col := range srcConfig.Schema {
-		// Ignore the 'embedding' and '_is_tainted' columns since they don't exist in the source DB
 		if !col.Virtual {
 			allColumns = append(allColumns, col.Column)
-		}
-		if col.PrimaryKey {
-			pkColumn = col.Column
 		}
 	}
 
@@ -127,19 +247,31 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 	batchSize := 1000
 	totalSynced := 0
 
-	// Retrieve checkpoint from isolated metadata store to decouple backfill from real-time streaming events
+	// Retrieve durable checkpoint supporting both numeric and UUID/string cursors (JB-03)
 	checkpointKey := "backfill_checkpoint_" + tableName
-	lastID := 0
+	var lastCursor string
 	if p.duckDB != nil {
-		if cp, err := p.duckDB.GetCheckpoint(ctx, checkpointKey); err == nil && cp > 0 {
-			lastID = cp
+		if cpStr, err := p.duckDB.GetStringCheckpoint(ctx, checkpointKey); err == nil {
+			lastCursor = cpStr
 		}
 	}
-	log.Printf("📊 Resuming Backfill for '%s' from checkpoint ID > %d...", tableName, lastID)
+	log.Printf("📊 Resuming Backfill for '%s' from checkpoint '%s'...", tableName, lastCursor)
+
+	isNumericPK := srcConfig.IsPrimaryKeyNumeric()
 
 	for {
+		// Convert cursor to appropriate type for the driver
+		var cursorArg any = lastCursor
+		if isNumericPK {
+			var numID int
+			if lastCursor != "" {
+				_, _ = fmt.Sscanf(lastCursor, "%d", &numID)
+			}
+			cursorArg = numID
+		}
+
 		// 1. Fetch a batch of historical records dynamically
-		records, err := p.source.FetchBatch(ctx, tableName, allColumns, pkColumn, lastID, batchSize)
+		records, err := p.source.FetchBatch(ctx, tableName, allColumns, pkColumn, cursorArg, batchSize)
 		if err != nil {
 			return fmt.Errorf("FetchBatch failed: %w", err)
 		}
@@ -148,19 +280,16 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 			break // No more historical data to sync
 		}
 
-		batchMaxID := lastID
+		batchLastCursor := lastCursor
 
 		// 2. Process each historical record through the Zero-Trust Governance and Embedding flow
 		for _, rawMap := range records {
-			// Convert the raw mapped data into the format processRecord expects
-			// For backfill, the entire row is treated as Metadata, with Content and ID extracted
 			var content string
 			var idStr string
 
 			if c, ok := rawMap[contentCol].(string); ok {
 				content = c
 			} else {
-				// Fallback: Marshal the entire row as JSON if content column is missing or not a string
 				contentBytes, _ := json.Marshal(rawMap)
 				content = string(contentBytes)
 			}
@@ -168,8 +297,6 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 				idStr = fmt.Sprintf("%v", id)
 			}
 
-			// Package as a RawRecord to reuse the battle-tested processRecord pipeline
-			// We marshal rawMap to simulate the JSON payload coming from the real-time trigger
 			metaBytes, _ := json.Marshal(rawMap)
 			record := RawRecord{
 				ID:       idStr,
@@ -193,50 +320,28 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 				}
 			}
 			if procErr != nil {
-				return fmt.Errorf("backfill halted at record %s (lastID=%d): %w", record.ID, lastID, procErr)
+				return fmt.Errorf("backfill halted at record %s (cursor=%s): %w", record.ID, lastCursor, procErr)
 			}
 
-			// Update batchMaxID ONLY after successful processing (with integer overflow defense)
+			// Update batchLastCursor ONLY after successful processing (supporting string, UUID, or int)
 			if rawID, exists := rawMap[pkColumn]; exists {
-				var currentID int
-				switch v := rawID.(type) {
-				case int64:
-					if v > math.MaxInt {
-						currentID = math.MaxInt
-					} else {
-						currentID = int(v)
-					}
-				case int32:
-					currentID = int(v)
-				case int:
-					currentID = v
-				case float64:
-					if v > float64(math.MaxInt) {
-						currentID = math.MaxInt
-					} else {
-						currentID = int(v)
-					}
-				}
-				if currentID > batchMaxID {
-					batchMaxID = currentID
-				}
+				batchLastCursor = fmt.Sprintf("%v", rawID)
 			}
 		}
 
-		// Persist durable checkpoint after successful batch processing
-		if batchMaxID > lastID {
-			lastID = batchMaxID
+		// Persist durable checkpoint after successful batch processing (JB-03)
+		if batchLastCursor != "" && batchLastCursor != lastCursor {
+			lastCursor = batchLastCursor
 			if p.duckDB != nil {
-				if err := p.duckDB.SetCheckpoint(ctx, checkpointKey, lastID); err != nil {
-					log.Printf("⚠️ Failed to persist backfill checkpoint for %s (ID %d): %v", sanitizeLog(tableName), lastID, err)
+				if err := p.duckDB.SetStringCheckpoint(ctx, checkpointKey, lastCursor); err != nil {
+					log.Printf("⚠️ Failed to persist backfill checkpoint for %s (cursor %s): %v", sanitizeLog(tableName), lastCursor, err)
 				}
 			}
 		}
 
 		totalSynced += len(records)
-		log.Printf("⏳ Backfill progress: synced %d records so far...", totalSynced)
+		log.Printf("⏳ Backfill progress for '%s': synced %d records so far...", tableName, totalSynced)
 
-		// If we fetched less than the limit, we've hit the end of the table
 		if len(records) < batchSize {
 			break
 		}
@@ -249,19 +354,23 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 		}
 	}
 
-	log.Printf("✅ Historical Sync Complete: %d legacy records securely vectorized and stored.", totalSynced)
+	log.Printf("✅ Historical Sync Complete for '%s': %d legacy records securely vectorized and stored.", tableName, totalSynced)
 	return nil
 }
 
 // processRecord handles the end-to-end flow for a single record: schema resolution,
-// governance enforcement, embedding generation, and dynamic storage.
+// governance enforcement, in-text PII redaction, embedding generation, and dynamic storage.
 func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	targetTable := record.Table
 	if targetTable == "" {
-		targetTable = p.manifest.Sources[0].Table
+		if p.sourceDef.Table != "" {
+			targetTable = p.sourceDef.Table
+		} else if p.manifest != nil && len(p.manifest.Sources) > 0 {
+			targetTable = p.manifest.Sources[0].Table
+		}
 	}
 
-	// 0. Handle Deletion / Tombstone event
+	// 0. Handle Deletion / Tombstone event (JB-02 / JB-03)
 	if record.IsDeleted {
 		log.Printf("🗑️ [Ingestion] Purging deleted record %s from vector cache '%s'...", sanitizeLog(record.ID), sanitizeLog(targetTable))
 		if err := p.duckDB.DeleteRecord(ctx, targetTable, "id", record.ID); err != nil {
@@ -277,22 +386,31 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	embeddingType := "FLOAT[3]" // Fallback dimension
 	contentColName := "content" // Fallback content column
 
-	for _, src := range p.manifest.Sources {
-		if src.Table == targetTable {
-			tableSchema = src.Schema
-			if src.ContentColumn != "" {
-				contentColName = src.ContentColumn
-			}
-			if src.LLMModel != "" {
-				llmModel = src.LLMModel
-			}
-			for _, col := range src.Schema {
-				if col.Column == "embedding" {
-					embeddingType = strings.ToUpper(col.Type)
-					break
+	if p.manifest != nil {
+		for _, src := range p.manifest.Sources {
+			if src.Table == targetTable {
+				tableSchema = src.Schema
+				if src.ContentColumn != "" {
+					contentColName = src.ContentColumn
 				}
+				if src.LLMModel != "" {
+					llmModel = src.LLMModel
+				}
+				for _, col := range src.Schema {
+					if col.Column == "embedding" {
+						embeddingType = strings.ToUpper(col.Type)
+						break
+					}
+				}
+				break
 			}
-			break
+		}
+	}
+
+	if len(tableSchema) == 0 && len(p.sourceDef.Schema) > 0 {
+		tableSchema = p.sourceDef.Schema
+		if p.sourceDef.ContentColumn != "" {
+			contentColName = p.sourceDef.ContentColumn
 		}
 	}
 
@@ -300,15 +418,25 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 		return fmt.Errorf("schema not found for target table '%s'", targetTable)
 	}
 
+	pkColName := "id"
+	for _, col := range tableSchema {
+		if col.PrimaryKey {
+			pkColName = col.Column
+			break
+		}
+	}
+
 	// 2. Prepare dynamic map for the Governance Processor
 	rawMap := make(map[string]any)
-
-	// Safely unmarshal the raw JSON metadata string into the generic map
 	if err := json.Unmarshal([]byte(record.Metadata), &rawMap); err != nil {
 		log.Printf("⚠️ [Ingestion Warning]: Failed to parse metadata JSON for record %s: %v", sanitizeLog(record.ID), err)
 	}
 
 	// Ensure core fields are mapped to their canonical schema definitions
+	if record.ID != "" {
+		rawMap[pkColName] = record.ID
+		rawMap["id"] = record.ID
+	}
 	if record.Content != "" {
 		rawMap[contentColName] = record.Content
 		rawMap["content"] = record.Content
@@ -335,9 +463,10 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 		return fmt.Errorf("fail-closed: content column '%s' missing or empty in governance output for record %s", contentColName, record.ID)
 	}
 
-	// Keep canonical content synchronized with the sanitized value
-	safeMap["content"] = contentToVectorize
-	safeMessage := contentToVectorize
+	// JB-05: IN-TEXT PII SANITIZATION BEFORE VECTORIZATION
+	// Even in free-text columns, redact CPF, emails, cards, and phone numbers before sending to the embedder!
+	safeMessage := dynamic.SanitizeEntitiesInText(contentToVectorize)
+	safeMap["content"] = safeMessage
 
 	// 5. Generate Semantic Embeddings via Local LLM (Ollama)
 	cleanModel := sanitizeLog(llmModel)
@@ -352,7 +481,7 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	// 6. Restructure metadata payload for storage (filtering out top-level schema columns)
 	metadataOut := make(map[string]any)
 	for k, v := range safeMap {
-		if k != "id" && k != "content" && k != "embedding" && k != "_is_tainted" && v != nil {
+		if k != "id" && k != pkColName && k != "content" && k != contentColName && k != "embedding" && k != "_is_tainted" && v != nil {
 			metadataOut[k] = v
 		}
 	}
@@ -360,12 +489,23 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	metadataBytes, err := json.Marshal(metadataOut)
 	if err != nil {
 		log.Printf("⚠️ [Ingestion Warning]: Failed to marshal sanitized metadata for record %s: %v", cleanID, err)
-		metadataBytes = []byte("{}") // Fallback to empty JSON object
+		metadataBytes = []byte("{}")
 	}
 
 	// 7. Assemble the final unified record map matching the DuckDB target schema
+	recordID := record.ID
+	if recordID == "" && safeMap["id"] != nil {
+		recordID = fmt.Sprintf("%v", safeMap["id"])
+	}
+	if recordID == "" && safeMap[pkColName] != nil {
+		recordID = fmt.Sprintf("%v", safeMap[pkColName])
+	}
+	if recordID == "" {
+		return fmt.Errorf("fail-closed: missing primary key ID for record in table '%s'", targetTable)
+	}
+
 	finalRecord := map[string]any{
-		"id":          safeMap["id"],
+		"id":          recordID,
 		"content":     safeMessage,
 		"metadata":    string(metadataBytes),
 		"embedding":   vector,

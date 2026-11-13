@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
 # Ensure Go binaries (like govulncheck) are in PATH
 export PATH="$PATH:$(go env GOPATH)/bin"

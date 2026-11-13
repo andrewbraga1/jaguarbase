@@ -74,24 +74,26 @@ func main() {
 	processor := dynamic.NewProcessor(vault, scanner)
 	// -------------------------------------------------------------------------------
 
-	// --- PHASE 4: Start Agnostic Ingestion Pipeline (Air Gap) ---
+	// --- PHASE 4: Start Agnostic Ingestion Pipelines for All Declared Sources (JB-04) ---
 	pluggedDSN := os.Getenv("JAGUARBASE_DB_PLUGGED")
-	tableName := manifest.Sources[0].Table
-
 	llmHost := os.Getenv("LLM_API_URL")
 	aiAdapter := ai.NewAiAdapter(llmHost)
+
 	if pluggedDSN == "" {
 		log.Println("⚠️ JAGUARBASE_DB_PLUGGED not set. Ingestion pipeline bypassed.")
 	} else {
-		adapter, err := ingestion.NewAdapter(pluggedDSN, tableName)
-		if err != nil {
-			log.Printf("⚠️ Warning: Failed to plug database adapter: %v", err)
-		} else {
-			pipeline := ingestion.NewPipeline(adapter, dbEngine, manifest, aiAdapter, processor)
+		for _, src := range manifest.Sources {
+			cleanTable := strings.ReplaceAll(strings.ReplaceAll(src.Table, "\n", ""), "\r", "")
+			adapter, err := ingestion.NewAdapterForSource(pluggedDSN, src)
+			if err != nil {
+				log.Printf("⚠️ Warning: Failed to plug database adapter for table '%s': %v", cleanTable, err)
+				continue
+			}
+			pipeline := ingestion.NewPipelineForSource(adapter, dbEngine, manifest, src, aiAdapter, processor)
 			go pipeline.Start(ctx)
 		}
 	}
-	// ------------------------------------------------------------
+	// -----------------------------------------------------------------------------------
 
 	// Secret key for Zero-Trust Signature
 	hmacEnv := os.Getenv("JAGUARBASE_HMAC_SECRET")

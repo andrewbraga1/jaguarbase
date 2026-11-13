@@ -359,18 +359,37 @@ func (d *DuckDBEngine) InitMetadata(ctx context.Context) error {
 	return err
 }
 
-// GetCheckpoint retrieves an isolated ingestion checkpoint without interference from real-time events.
-func (d *DuckDBEngine) GetCheckpoint(ctx context.Context, key string) (int, error) {
+// GetStringCheckpoint retrieves an arbitrary checkpoint string (supporting integer, UUID, or string cursors).
+func (d *DuckDBEngine) GetStringCheckpoint(ctx context.Context, key string) (string, error) {
 	if err := d.InitMetadata(ctx); err != nil {
-		return 0, err
+		return "", err
 	}
 	var valStr string
 	query := `SELECT value FROM _jaguarbase_metadata WHERE key = ?`
 	err := d.db.QueryRowContext(ctx, query, key).Scan(&valStr)
 	if err == sql.ErrNoRows {
-		return 0, nil
+		return "", nil
 	}
 	if err != nil {
+		return "", err
+	}
+	return valStr, nil
+}
+
+// SetStringCheckpoint atomically persists an arbitrary checkpoint string.
+func (d *DuckDBEngine) SetStringCheckpoint(ctx context.Context, key string, checkpoint string) error {
+	if err := d.InitMetadata(ctx); err != nil {
+		return err
+	}
+	query := `INSERT OR REPLACE INTO _jaguarbase_metadata (key, value) VALUES (?, ?)`
+	_, err := d.db.ExecContext(ctx, query, key, checkpoint)
+	return err
+}
+
+// GetCheckpoint retrieves an isolated ingestion checkpoint without interference from real-time events.
+func (d *DuckDBEngine) GetCheckpoint(ctx context.Context, key string) (int, error) {
+	valStr, err := d.GetStringCheckpoint(ctx, key)
+	if err != nil || valStr == "" {
 		return 0, err
 	}
 	var id int
@@ -382,10 +401,5 @@ func (d *DuckDBEngine) GetCheckpoint(ctx context.Context, key string) (int, erro
 
 // SetCheckpoint atomically persists an ingestion checkpoint in the isolated metadata store.
 func (d *DuckDBEngine) SetCheckpoint(ctx context.Context, key string, checkpoint int) error {
-	if err := d.InitMetadata(ctx); err != nil {
-		return err
-	}
-	query := `INSERT OR REPLACE INTO _jaguarbase_metadata (key, value) VALUES (?, ?)`
-	_, err := d.db.ExecContext(ctx, query, key, fmt.Sprintf("%d", checkpoint))
-	return err
+	return d.SetStringCheckpoint(ctx, key, fmt.Sprintf("%d", checkpoint))
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -33,6 +34,38 @@ type SourceDef struct {
 	ContentColumn string      `yaml:"content_column"`
 	LLMModel      string      `yaml:"llm_model,omitempty"`
 	Schema        []ColumnDef `yaml:"schema"`
+}
+
+// GetPrimaryKeyColumn returns the designated primary key column name, defaulting to "id".
+func (s SourceDef) GetPrimaryKeyColumn() string {
+	for _, col := range s.Schema {
+		if col.PrimaryKey {
+			return col.Column
+		}
+	}
+	for _, col := range s.Schema {
+		if col.Column == "id" {
+			return col.Column
+		}
+	}
+	return "id"
+}
+
+// GetPrimaryKeyType returns the normalized lowercase data type of the primary key.
+func (s SourceDef) GetPrimaryKeyType() string {
+	pkCol := s.GetPrimaryKeyColumn()
+	for _, col := range s.Schema {
+		if col.Column == pkCol {
+			return strings.ToLower(strings.TrimSpace(col.Type))
+		}
+	}
+	return "int"
+}
+
+// IsPrimaryKeyNumeric returns true if the primary key column is an integer or serial type.
+func (s SourceDef) IsPrimaryKeyNumeric() bool {
+	t := s.GetPrimaryKeyType()
+	return t == "int" || t == "int4" || t == "int8" || t == "bigint" || t == "serial" || t == "bigserial" || t == "integer"
 }
 
 // Manifest represents the entire jaguardb.yaml configuration.
@@ -106,6 +139,15 @@ func LoadManifest(path string) (*Manifest, error) {
 
 		if !hasPK {
 			return nil, fmt.Errorf("invalid manifest: table '%s' must define at least one primary key", src.Table)
+		}
+
+		// Validate that the primary key type is supported by the ingestion pipeline
+		pkType := src.GetPrimaryKeyType()
+		switch pkType {
+		case "int", "int4", "int8", "bigint", "serial", "bigserial", "integer", "string", "uuid", "varchar", "text":
+			// Supported PK types
+		default:
+			return nil, fmt.Errorf("invalid manifest: unsupported primary key type '%s' for column '%s' in table '%s' (supported: integer, bigint, serial, string, uuid, varchar, text)", pkType, src.GetPrimaryKeyColumn(), src.Table)
 		}
 
 		// Ensure content column is explicitly declared in schema for fail-closed governance

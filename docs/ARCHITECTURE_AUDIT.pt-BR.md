@@ -223,4 +223,60 @@ Contudo, a auditoria funcional identificou **desconexões semânticas críticas 
 * **Localização:** `go.mod`, `Dockerfile`, `internal/server/mcp_test.go`
 * **Remediação Implementada:** A biblioteca padrão do Go (`net/http@go1.26.10`) continha vulnerabilidade de race condition em cabeçalhos sob `http.MaxBytesReader` causando crash no servidor (GO-2026-6859). A toolchain base foi atualizada de `1.26.10` para a versão corrigida `1.26.11` no `go.mod` e `Dockerfile`, e a suíte de testes foi expandida com o teste concorrente `TestMCPServer_ConcurrentMaxBytesReaderRace` sob o detector de data races (`-race`).
 
+---
+
+## 🛡️ Rodada 4 de Blindagem: Resiliência em Tempo Real, Chaves Primárias Universais, Ingestão Multifonte e Redação de PII em Texto
+
+### 28. Resiliência de Streaming em Tempo Real, Retry com Backoff e Loop de Reconciliação Dead-Letter (JB-01)
+* **Localização:** `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Apontamento:** No loop em tempo real, falhas temporárias no embedder ou no banco descartavam o evento apenas registrando log, causando descompasso permanente no índice para atualizações e deleções mutáveis.
+* **Remediação Implementada:**
+  1. Adicionado loop de 3 tentativas síncronas com backoff exponencial em `processRecord`.
+  2. Implementada fila dead-letter thread-safe em memória (`failedQueue`) para armazenar registros que falharem após as 3 tentativas.
+  3. Criado loop de reconciliação em background (`reconciliationLoop`) executado periodicamente e sob demanda (`TriggerReconciliation`), reprocessando registros pendentes até a convergência total.
+  4. Adicionada interface `ReconnectionNotifier` nos adaptadores de fonte para disparar passagens imediatas de reconciliação ao restabelecer conexão com o banco.
+  5. Validada a convergência com o teste `TestPipeline_RealTimeReconciliation_JB01`.
+
+### 29. Sentinela Tipado `ErrRecordNotFound` e Integridade de Iteração de Linhas em Tombstones (JB-02)
+* **Localização:** `internal/ingestion/postgres_adapter.go`, `internal/ingestion/pipeline_test.go`
+* **Apontamento:** Quando `rows.Next()` retornava falso, `fetchRecordDynamic` devolvia um erro genérico sem consultar `rows.Err()`. Falhas de rede transitórias ou erros durante a iteração podiam ser interpretados erroneamente como ausência do registro, levando o `Watch` a emitir tombstones falsos que deletavam vetores legítimos no DuckDB.
+* **Remediação Implementada:**
+  1. Introduzido erro sentinela tipado `var ErrRecordNotFound = errors.New("record not found")`.
+  2. Adicionada verificação estrita de `rows.Err()` antes de concluir ausência e após o scan das colunas.
+  3. O `Watch` foi atualizado para verificar estritamente `errors.Is(err, ErrRecordNotFound)` antes de emitir registro de tombstone (`IsDeleted: true`). Falhas de consulta transitórias agora geram log e pulam sem expurgar dados do vetor.
+  4. Validado com o teste `TestPostgresAdapter_TombstoneIntegrity_JB02`.
+
+### 30. Colunas de Chave Primária Arbitrárias e Cursores Universais (UUID, String, Numérico) (JB-03)
+* **Localização:** `internal/config/manifest.go`, `internal/engine/duckdb.go`, `internal/ingestion/postgres_adapter.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Apontamento:** O manifesto permitia definir qualquer coluna como chave primária, mas o pipeline assumia chaves numéricas com nome `"id"`, quebrando comparações de cursor no backfill e buscas dinâmicas em tabelas com chaves UUID ou string (ex: `ticket_uuid UUID`).
+* **Remediação Implementada:**
+  1. Adicionados métodos `GetPrimaryKeyColumn()`, `GetPrimaryKeyType()` e `IsPrimaryKeyNumeric()` em `SourceDef` com validação fail-closed no boot para tipos suportados (`integer`, `bigint`, `serial`, `uuid`, `varchar`, `text`).
+  2. Estendido o armazenamento de checkpoints do DuckDB com `GetStringCheckpoint` e `SetStringCheckpoint`, permitindo persistir cursores arbitrários em string/UUID além de inteiros.
+  3. Atualizada a assinatura de `FetchBatch` para aceitar `lastCursor any` e manipular consultas de continuação dinamicamente entre cursores numéricos e UUID/string.
+  4. Atualizado o `PostgresAdapter` para consultar dinamicamente `WHERE %s = $1` com a coluna PK configurada e mapear o valor para o `id` unificado do DuckDB.
+  5. Atualizado o `processRecord` para resolver dinamicamente o nome da chave primária e preencher `finalRecord["id"]` a partir de `record.ID` ou `safeMap[pkColName]`.
+  6. Validado com o teste `TestPipeline_UUIDPrimaryKey_JB03`.
+
+### 31. Orquestração Concorrente de Múltiplas Fontes de Ingestão (JB-04)
+* **Localização:** `cmd/jaguarbase/main.go`, `internal/ingestion/factory.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Apontamento:** O `AutoMigrate` criava as tabelas para todas as fontes do manifesto, mas o `main.go` instanciou o pipeline apenas para `manifest.Sources[0]`, deixando as demais fontes declaradas sem ingestão automática.
+* **Remediação Implementada:**
+  1. Criadas funções construtoras `NewAdapterForSource(dsn, srcDef)` e `NewPipelineForSource(adapter, duckDB, manifest, srcDef, embedder, processor)`.
+  2. Atualizada a Fase 4 do `main.go` para iterar sobre todas as fontes declaradas em `manifest.Sources` e iniciar um pipeline de ingestão independente e concorrente para cada tabela.
+  3. Cada pipeline mantém checkpoints isolados dedicados (`backfill_checkpoint_<tableName>`), seu próprio listener em tempo real e loop de reconciliação dead-letter independente.
+  4. Validado com o teste `TestPipeline_MultiSource_JB04`.
+
+### 32. Redação de PII em Texto Livre Multissintaxe Pré-Vetorização (JB-05)
+* **Localização:** `internal/dynamic/processor.go`, `internal/ingestion/pipeline.go`, `internal/ingestion/pipeline_test.go`
+* **Apontamento:** A governança por coluna tokenizava colunas dedicadas, mas campos de texto livre (`untrusted_input` ou conteúdo padrão) podiam conter dados sensíveis embutidos na mensagem (CPF, email, cartão de crédito, telefone) que eram enviados em claro para embedders de LLM locais ou remotos.
+* **Remediação Implementada:**
+  1. Implementada a função `dynamic.SanitizeEntitiesInText(text)` com expressões regulares de alta performance para detecção e substituição de CPFs formatados/desformatados, emails RFC-5322, cartões de crédito Visa/Mastercard/Amex e telefones nacionais/internacionais.
+  2. Integrado o `dynamic.SanitizeEntitiesInText` no `processRecord` imediatamente antes da chamada a `embedder.Generate`, garantindo que nenhum modelo vetorial receba PII em claro.
+  3. Adicionada diretiva de governança `pii_mask` em `dynamic.ProcessRow`.
+  4. Validado com o teste `TestPipeline_InTextPIIRedaction_JB05` assegurando que CPFs, emails e cartões inline sejam substituídos por `[CPF_REDACTED]`, `[EMAIL_REDACTED]` e `[CARD_REDACTED]`.
+
+### 33. Endurecimento Fail-Closed do Script de Auditoria de Segurança
+* **Localização:** `audit.sh`
+* **Remediação Implementada:** Adicionado `set -eo pipefail` garantindo que qualquer falha nos pipelines de varredura do Trivy, GoSec ou Govulncheck interrompa imediatamente a execução com código de saída não-zero.
+
 

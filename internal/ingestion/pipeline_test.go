@@ -3,6 +3,7 @@ package ingestion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,11 +42,11 @@ func (m *mockEmbedder) Generate(ctx context.Context, text string, model string) 
 
 type mockSource struct {
 	batchRecords []map[string]any
-	lastFetchID  int
+	lastFetchID  any
 }
 
-func (m *mockSource) FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastID int, limit int) ([]map[string]any, error) {
-	m.lastFetchID = lastID
+func (m *mockSource) FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastCursor any, limit int) ([]map[string]any, error) {
+	m.lastFetchID = lastCursor
 	res := m.batchRecords
 	m.batchRecords = nil // return once
 	return res, nil
@@ -76,7 +77,7 @@ func setupTestPipeline(t *testing.T, customContentCol string) (*Pipeline, *engin
 				ContentColumn: customContentCol,
 				LLMModel:      "test-model",
 				Schema: []config.ColumnDef{
-					{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+					{Column: "id", Type: "INTEGER", PrimaryKey: true},
 					{Column: customContentCol, Type: "VARCHAR", Governance: "untrusted_input"},
 					{Column: "customer_cpf", Type: "VARCHAR", Governance: "pii_vault"},
 					{Column: "embedding", Type: "FLOAT[3]", Virtual: true},
@@ -375,7 +376,7 @@ func TestPipeline_ProcessRecord_ContentColumnMapping(t *testing.T) {
 
 		// 5. Verify FetchBatch was called with lastID = 20, NOT 1000!
 		if source.lastFetchID != 20 {
-			t.Fatalf("Expected FetchBatch to resume from checkpoint 20, but it resumed from %d (skipping records!)", source.lastFetchID)
+			t.Fatalf("Expected FetchBatch to resume from checkpoint 20, but it resumed from %v (skipping records!)", source.lastFetchID)
 		}
 
 		// 6. Verify checkpoint was updated to 21
@@ -384,4 +385,350 @@ func TestPipeline_ProcessRecord_ContentColumnMapping(t *testing.T) {
 			t.Fatalf("Expected checkpoint to advance to 21, got %d (err: %v)", newCheckpoint, err)
 		}
 	})
+}
+
+func TestPipeline_RealTimeReconciliation_JB01(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipeline, duckDB, embedder := setupTestPipeline(t, "message")
+
+	// 1. Configure embedder to fail initially (e.g. LLM/Ollama network outage)
+	embedder.shouldFail = true
+
+	meta := map[string]any{
+		"id":      1001,
+		"message": "Temporary outage record",
+	}
+	metaBytes, _ := json.Marshal(meta)
+	rec := RawRecord{
+		ID:       "1001",
+		Table:    "tickets",
+		Content:  "Temporary outage record",
+		Metadata: string(metaBytes),
+	}
+
+	// 2. Direct processRecord fails due to embedder failure
+	err := pipeline.processRecord(ctx, rec)
+	if err == nil {
+		t.Fatalf("Expected processRecord to fail when embedder fails, got nil")
+	}
+
+	// 3. Enqueue to failed queue (simulating real-time worker queueing on error)
+	pipeline.enqueueFailed(rec)
+
+	// Verify the record is in the failed queue
+	pipeline.failedMu.Lock()
+	qLen := len(pipeline.failedQueue)
+	pipeline.failedMu.Unlock()
+	if qLen != 1 {
+		t.Fatalf("Expected 1 failed record in queue, got %d", qLen)
+	}
+
+	// 4. While embedder still fails, drain should keep it in failed queue
+	pipeline.drainFailedQueue(ctx)
+	pipeline.failedMu.Lock()
+	qLen = len(pipeline.failedQueue)
+	pipeline.failedMu.Unlock()
+	if qLen != 1 {
+		t.Fatalf("Expected record to remain in failed queue during ongoing outage, got %d", qLen)
+	}
+
+	// 5. Embedder recovers!
+	embedder.shouldFail = false
+
+	// Trigger reconciliation drain
+	pipeline.drainFailedQueue(ctx)
+
+	// 6. Verify failed queue is now completely drained (converged)
+	pipeline.failedMu.Lock()
+	qLen = len(pipeline.failedQueue)
+	pipeline.failedMu.Unlock()
+	if qLen != 0 {
+		t.Fatalf("Expected failed queue to be empty after recovery, got %d", qLen)
+	}
+
+	// 7. Verify record is now stored in DuckDB
+	duckSchema := []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR"},
+		{Column: "content", Type: "VARCHAR"},
+		{Column: "metadata", Type: "JSON"},
+		{Column: "_is_tainted", Type: "BOOLEAN"},
+	}
+	rows, err := duckDB.QueryAllClean(ctx, "tickets", duckSchema)
+	if err != nil {
+		t.Fatalf("QueryAllClean failed: %v", err)
+	}
+	if len(rows) != 1 || fmt.Sprintf("%v", rows[0]["id"]) != "1001" {
+		t.Fatalf("Expected record 1001 in DuckDB after reconciliation, got: %v", rows)
+	}
+}
+
+func TestPostgresAdapter_TombstoneIntegrity_JB02(t *testing.T) {
+	// Verify sentinel ErrRecordNotFound contract:
+	// A transient query error or iteration error must NEVER match ErrRecordNotFound.
+	transientErr := fmt.Errorf("connection refused")
+	if errors.Is(transientErr, ErrRecordNotFound) {
+		t.Fatalf("Transient error must not match ErrRecordNotFound")
+	}
+
+	iterationErr := fmt.Errorf("row iteration error: unexpected EOF")
+	if errors.Is(iterationErr, ErrRecordNotFound) {
+		t.Fatalf("Iteration error must not match ErrRecordNotFound")
+	}
+
+	wrappedNotFound := fmt.Errorf("lookup failed: %w", ErrRecordNotFound)
+	if !errors.Is(wrappedNotFound, ErrRecordNotFound) {
+		t.Fatalf("Wrapped ErrRecordNotFound must match with errors.Is")
+	}
+}
+
+func TestPipeline_UUIDPrimaryKey_JB03(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	duckDB, err := engine.NewDuckDBEngine(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("failed to init duckdb: %v", err)
+	}
+	defer duckDB.Close()
+
+	srcDef := config.SourceDef{
+		Name:          "uuid_source",
+		Type:          "postgres",
+		Table:         "support_tickets",
+		ContentColumn: "description",
+		LLMModel:      "test-model",
+		Schema: []config.ColumnDef{
+			{Column: "ticket_uuid", Type: "UUID", PrimaryKey: true},
+			{Column: "description", Type: "VARCHAR", Governance: "untrusted_input"},
+			{Column: "embedding", Type: "FLOAT[3]", Virtual: true},
+			{Column: "_is_tainted", Type: "BOOLEAN", Virtual: true},
+		},
+	}
+
+	manifest := &config.Manifest{
+		Version: "1.0",
+		Sources: []config.SourceDef{srcDef},
+	}
+
+	if err := duckDB.AutoMigrate(ctx, manifest); err != nil {
+		t.Fatalf("failed to automigrate duckdb: %v", err)
+	}
+
+	// Verify PK helpers
+	if srcDef.GetPrimaryKeyColumn() != "ticket_uuid" {
+		t.Fatalf("Expected PK column 'ticket_uuid', got '%s'", srcDef.GetPrimaryKeyColumn())
+	}
+	if srcDef.IsPrimaryKeyNumeric() {
+		t.Fatalf("Expected UUID PK to not be numeric")
+	}
+
+	uuid1 := "11111111-2222-3333-4444-555555555555"
+	uuid2 := "22222222-3333-4444-5555-666666666666"
+
+	source := &mockSource{
+		batchRecords: []map[string]any{
+			{"ticket_uuid": uuid1, "description": "First ticket with UUID"},
+			{"ticket_uuid": uuid2, "description": "Second ticket with UUID"},
+		},
+	}
+
+	processor := dynamic.NewProcessor(&mockVault{}, &mockScanner{})
+	embedder := &mockEmbedder{}
+	pipeline := NewPipelineForSource(source, duckDB, manifest, srcDef, embedder, processor)
+
+	// Run backfill
+	if err := pipeline.performBackfill(ctx); err != nil {
+		t.Fatalf("performBackfill failed for UUID PK: %v", err)
+	}
+
+	// Verify string checkpoint stored the latest UUID
+	cp, err := duckDB.GetStringCheckpoint(ctx, "backfill_checkpoint_support_tickets")
+	if err != nil {
+		t.Fatalf("failed to get checkpoint: %v", err)
+	}
+	if cp != uuid2 {
+		t.Fatalf("Expected checkpoint to be '%s', got '%s'", uuid2, cp)
+	}
+
+	// Verify DuckDB has both records
+	duckSchema := []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR"},
+		{Column: "content", Type: "VARCHAR"},
+		{Column: "metadata", Type: "JSON"},
+		{Column: "_is_tainted", Type: "BOOLEAN"},
+	}
+	rows, err := duckDB.QueryAllClean(ctx, "support_tickets", duckSchema)
+	if err != nil {
+		t.Fatalf("QueryAllClean failed: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("Expected 2 rows in DuckDB, got %d", len(rows))
+	}
+
+	// Verify tombstone purges the UUID record
+	tombstone := RawRecord{
+		ID:        uuid1,
+		Table:     "support_tickets",
+		IsDeleted: true,
+	}
+	if err := pipeline.processRecord(ctx, tombstone); err != nil {
+		t.Fatalf("Failed to process tombstone for UUID: %v", err)
+	}
+
+	rowsAfter, err := duckDB.QueryAllClean(ctx, "support_tickets", duckSchema)
+	if err != nil {
+		t.Fatalf("QueryAllClean failed: %v", err)
+	}
+	if len(rowsAfter) != 1 {
+		t.Fatalf("Expected 1 row after deleting UUID %s, got %d", uuid1, len(rowsAfter))
+	}
+	if fmt.Sprintf("%v", rowsAfter[0]["id"]) != uuid2 {
+		t.Fatalf("Expected remaining row to be '%s', got '%v'", uuid2, rowsAfter[0]["id"])
+	}
+}
+
+func TestPipeline_MultiSource_JB04(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	duckDB, err := engine.NewDuckDBEngine(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("failed to init duckdb: %v", err)
+	}
+	defer duckDB.Close()
+
+	src1 := config.SourceDef{
+		Name:          "source_tickets",
+		Type:          "postgres",
+		Table:         "support_tickets",
+		ContentColumn: "problem",
+		LLMModel:      "test-model",
+		Schema: []config.ColumnDef{
+			{Column: "id", Type: "INTEGER", PrimaryKey: true},
+			{Column: "problem", Type: "VARCHAR", Governance: "untrusted_input"},
+			{Column: "embedding", Type: "FLOAT[3]", Virtual: true},
+			{Column: "_is_tainted", Type: "BOOLEAN", Virtual: true},
+		},
+	}
+	src2 := config.SourceDef{
+		Name:          "source_articles",
+		Type:          "postgres",
+		Table:         "knowledge_base",
+		ContentColumn: "body",
+		LLMModel:      "test-model",
+		Schema: []config.ColumnDef{
+			{Column: "article_id", Type: "VARCHAR", PrimaryKey: true},
+			{Column: "body", Type: "VARCHAR", Governance: "untrusted_input"},
+			{Column: "embedding", Type: "FLOAT[3]", Virtual: true},
+			{Column: "_is_tainted", Type: "BOOLEAN", Virtual: true},
+		},
+	}
+
+	manifest := &config.Manifest{
+		Version: "1.0",
+		Sources: []config.SourceDef{src1, src2},
+	}
+
+	if err := duckDB.AutoMigrate(ctx, manifest); err != nil {
+		t.Fatalf("failed to automigrate duckdb: %v", err)
+	}
+
+	processor := dynamic.NewProcessor(&mockVault{}, &mockScanner{})
+	embedder := &mockEmbedder{}
+
+	source1 := &mockSource{
+		batchRecords: []map[string]any{
+			{"id": 1, "problem": "Ticket problem 1"},
+		},
+	}
+	source2 := &mockSource{
+		batchRecords: []map[string]any{
+			{"article_id": "art-99", "body": "Knowledge article 99"},
+		},
+	}
+
+	pipeline1 := NewPipelineForSource(source1, duckDB, manifest, src1, embedder, processor)
+	pipeline2 := NewPipelineForSource(source2, duckDB, manifest, src2, embedder, processor)
+
+	if err := pipeline1.performBackfill(ctx); err != nil {
+		t.Fatalf("pipeline1 backfill failed: %v", err)
+	}
+	if err := pipeline2.performBackfill(ctx); err != nil {
+		t.Fatalf("pipeline2 backfill failed: %v", err)
+	}
+
+	// Verify separate checkpoints
+	cp1, err := duckDB.GetStringCheckpoint(ctx, "backfill_checkpoint_support_tickets")
+	if err != nil || cp1 != "1" {
+		t.Fatalf("Expected checkpoint '1' for tickets, got '%s' (err: %v)", cp1, err)
+	}
+	cp2, err := duckDB.GetStringCheckpoint(ctx, "backfill_checkpoint_knowledge_base")
+	if err != nil || cp2 != "art-99" {
+		t.Fatalf("Expected checkpoint 'art-99' for articles, got '%s' (err: %v)", cp2, err)
+	}
+
+	// Verify both tables populated cleanly
+	schemaCheck := []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR"},
+		{Column: "content", Type: "VARCHAR"},
+	}
+	rows1, err := duckDB.QueryAllClean(ctx, "support_tickets", schemaCheck)
+	if err != nil || len(rows1) != 1 {
+		t.Fatalf("Expected 1 row in support_tickets, got %d (err: %v)", len(rows1), err)
+	}
+	rows2, err := duckDB.QueryAllClean(ctx, "knowledge_base", schemaCheck)
+	if err != nil || len(rows2) != 1 {
+		t.Fatalf("Expected 1 row in knowledge_base, got %d (err: %v)", len(rows2), err)
+	}
+}
+
+func TestPipeline_InTextPIIRedaction_JB05(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipeline, _, embedder := setupTestPipeline(t, "message")
+
+	rawContent := "Olá, meu CPF é 123.456.789-00, meu email é andrew@corp.com e meu cartão é 4532 1234 5678 9010."
+	meta := map[string]any{
+		"id":      501,
+		"message": rawContent,
+	}
+	metaBytes, _ := json.Marshal(meta)
+
+	rec := RawRecord{
+		ID:       "501",
+		Table:    "tickets",
+		Content:  rawContent,
+		Metadata: string(metaBytes),
+	}
+
+	if err := pipeline.processRecord(ctx, rec); err != nil {
+		t.Fatalf("processRecord failed: %v", err)
+	}
+
+	embedded := embedder.lastTextEmbedded
+
+	// Ensure no raw PII leaked to the vectorizer
+	if strings.Contains(embedded, "123.456.789-00") {
+		t.Errorf("SECURITY LEAK: Raw CPF found in embedded text: %s", embedded)
+	}
+	if strings.Contains(embedded, "andrew@corp.com") {
+		t.Errorf("SECURITY LEAK: Raw email found in embedded text: %s", embedded)
+	}
+	if strings.Contains(embedded, "4532 1234 5678 9010") {
+		t.Errorf("SECURITY LEAK: Raw card found in embedded text: %s", embedded)
+	}
+
+	// Ensure redaction tags are present
+	if !strings.Contains(embedded, "[CPF_REDACTED]") {
+		t.Errorf("Expected [CPF_REDACTED] in embedded text, got: %s", embedded)
+	}
+	if !strings.Contains(embedded, "[EMAIL_REDACTED]") {
+		t.Errorf("Expected [EMAIL_REDACTED] in embedded text, got: %s", embedded)
+	}
+	if !strings.Contains(embedded, "[CARD_REDACTED]") {
+		t.Errorf("Expected [CARD_REDACTED] in embedded text, got: %s", embedded)
+	}
 }

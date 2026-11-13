@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -12,24 +13,39 @@ import (
 	"github.com/lib/pq"
 )
 
+// ErrRecordNotFound is a sentinel error indicating that a record does not exist in the source table.
+var ErrRecordNotFound = errors.New("record not found")
+
 // PostgresAdapter connects to PostgreSQL and listens for real-time events.
 type PostgresAdapter struct {
-	db        *sql.DB
-	connStr   string
-	channel   string
-	tableName string
-	listener  *pq.Listener
-	ready     chan struct{}
+	db          *sql.DB
+	connStr     string
+	channel     string
+	tableName   string
+	pkColumn    string
+	contentCol  string
+	listener    *pq.Listener
+	ready       chan struct{}
+	reconnected chan struct{}
 }
 
-// NewPostgresAdapter initializes a new adapter.
-func NewPostgresAdapter(db *sql.DB, connStr, channel, tableName string) *PostgresAdapter {
+// NewPostgresAdapter initializes a new adapter with primary key and content column awareness.
+func NewPostgresAdapter(db *sql.DB, connStr, channel, tableName string, pkColumn, contentColumn string) *PostgresAdapter {
+	if pkColumn == "" {
+		pkColumn = "id"
+	}
+	if contentColumn == "" {
+		contentColumn = "content"
+	}
 	return &PostgresAdapter{
-		db:        db,
-		connStr:   connStr,
-		channel:   channel,
-		tableName: tableName,
-		ready:     make(chan struct{}),
+		db:          db,
+		connStr:     connStr,
+		channel:     channel,
+		tableName:   tableName,
+		pkColumn:    pkColumn,
+		contentCol:  contentColumn,
+		ready:       make(chan struct{}),
+		reconnected: make(chan struct{}, 1),
 	}
 }
 
@@ -38,11 +54,23 @@ func (p *PostgresAdapter) Ready() <-chan struct{} {
 	return p.ready
 }
 
+// Reconnected returns a channel that signals whenever the listener successfully re-establishes connection.
+func (p *PostgresAdapter) Reconnected() <-chan struct{} {
+	return p.reconnected
+}
+
 // Watch listens to the Postgres NOTIFY channel and fetches full records dynamically.
 func (p *PostgresAdapter) Watch(ctx context.Context, events chan<- RawRecord) error {
 	reportProblem := func(ev pq.ListenerEventType, err error) {
 		if err != nil {
-			log.Printf("⚠️ [Postgres Adapter] Listener error: %v", err)
+			log.Printf("⚠️ [Postgres Adapter] Listener error on table '%s': %v", sanitizeLog(p.tableName), err)
+		}
+		if ev == pq.ListenerEventReconnected {
+			log.Printf("🔄 [Postgres Adapter] Listener reconnected to table '%s'. Emitting reconciliation signal...", sanitizeLog(p.tableName))
+			select {
+			case p.reconnected <- struct{}{}:
+			default:
+			}
 		}
 	}
 
@@ -74,9 +102,10 @@ func (p *PostgresAdapter) Watch(ctx context.Context, events chan<- RawRecord) er
 			cleanRecordID := sanitizeLog(recordID)
 			record, err := p.fetchRecordDynamic(ctx, recordID)
 			if err != nil {
-				// If record is not found in Postgres, it indicates the record was DELETED!
-				if strings.Contains(err.Error(), "not found") {
-					log.Printf("🗑️ [Postgres Adapter] Record %s deleted in PostgreSQL; propagating tombstone to vector cache.", cleanRecordID)
+				// JB-02: Only emit tombstone when the record is strictly confirmed missing (ErrRecordNotFound)
+				// Transient query errors, network timeouts, or iteration errors must NOT delete the record!
+				if errors.Is(err, ErrRecordNotFound) {
+					log.Printf("🗑️ [Postgres Adapter] Record %s confirmed deleted in PostgreSQL; propagating tombstone to vector cache.", cleanRecordID)
 					events <- RawRecord{
 						ID:        recordID,
 						Table:     p.tableName,
@@ -84,7 +113,7 @@ func (p *PostgresAdapter) Watch(ctx context.Context, events chan<- RawRecord) er
 					}
 					continue
 				}
-				log.Printf("❌ [Postgres Adapter] Failed to fetch record %s: %v", cleanRecordID, err)
+				log.Printf("❌ [Postgres Adapter] Failed to fetch record %s (transient query error, NOT tombstone): %v", cleanRecordID, err)
 				continue
 			}
 
@@ -95,16 +124,26 @@ func (p *PostgresAdapter) Watch(ctx context.Context, events chan<- RawRecord) er
 
 // fetchRecordDynamic queries the record and routes columns dynamically.
 func (p *PostgresAdapter) fetchRecordDynamic(ctx context.Context, recordID string) (*RawRecord, error) {
+	cleanRecordID := sanitizeLog(recordID)
+	pkCol := p.pkColumn
+	if pkCol == "" {
+		pkCol = "id"
+	}
+
 	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("SELECT * FROM %s WHERE id = $1", p.tableName)
+	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = $1", p.tableName, pkCol)
 	rows, err := p.db.QueryContext(ctx, query, recordID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to query record %s: %w", cleanRecordID, err)
 	}
 	defer rows.Close()
 
 	if !rows.Next() {
-		return nil, fmt.Errorf("record %s not found", recordID)
+		// JB-02: Guard against error during row iteration before concluding absence
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("iteration error while checking record %s: %w", cleanRecordID, err)
+		}
+		return nil, ErrRecordNotFound
 	}
 
 	cols, err := rows.Columns()
@@ -121,6 +160,10 @@ func (p *PostgresAdapter) fetchRecordDynamic(ctx context.Context, recordID strin
 
 	if err := rows.Scan(valuePtrs...); err != nil {
 		return nil, err
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error during row scan for record %s: %w", cleanRecordID, err)
 	}
 
 	var id, content string
@@ -141,11 +184,15 @@ func (p *PostgresAdapter) fetchRecordDynamic(ctx context.Context, recordID strin
 			finalVal = val
 		}
 
-		if colName == "id" {
+		// Dynamic PK mapping: support arbitrary primary key column names (JB-03)
+		if colName == pkCol || (pkCol == "id" && colName == "id") {
 			id = fmt.Sprintf("%v", finalVal)
 		}
-		if colName == "message" || colName == "content" {
-			content = fmt.Sprintf("%v", finalVal)
+		// Dynamic content mapping: prioritize configured content column
+		if colName == p.contentCol || colName == "message" || colName == "content" {
+			if content == "" || colName == p.contentCol {
+				content = fmt.Sprintf("%v", finalVal)
+			}
 		}
 		// Retain all raw fields in metaMap to prevent dynamic schema dropping
 		metaMap[colName] = finalVal
@@ -174,24 +221,52 @@ func (p *PostgresAdapter) Close() error {
 
 // FetchBatch performs a dynamic fetch for historical records (Backfill).
 // It queries the database using agnostic mapping and returns a slice of generic maps,
-// completely decoupling the Ingestion pipeline from the physical schema.
-func (p *PostgresAdapter) FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastID int, limit int) ([]map[string]any, error) {
+// completely decoupling the Ingestion pipeline from the physical schema and supporting arbitrary PK types.
+func (p *PostgresAdapter) FetchBatch(ctx context.Context, tableName string, columns []string, pkColumn string, lastCursor any, limit int) ([]map[string]any, error) {
 	if len(columns) == 0 {
 		return nil, fmt.Errorf("no columns provided for dynamic fetch")
 	}
 
-	// Build the SELECT query dynamically for historical syncing
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s > $1 ORDER BY %s ASC LIMIT $2",
-		strings.Join(columns, ", "),
-		tableName,
-		pkColumn,
-		pkColumn,
-	)
+	var query string
+	var args []any
 
-	// Note: Assuming 'p.db' is the *sql.DB instance in your ingestion PostgresAdapter
-	rows, err := p.db.QueryContext(ctx, query, lastID, limit)
+	// Support both initial fetch (cursor zero/nil/empty) and continuation cursor across types (int, string, uuid)
+	isInitial := false
+	if lastCursor == nil {
+		isInitial = true
+	} else {
+		switch v := lastCursor.(type) {
+		case int:
+			isInitial = (v <= 0)
+		case int64:
+			isInitial = (v <= 0)
+		case string:
+			isInitial = (v == "" || v == "0")
+		}
+	}
+
+	if isInitial {
+		// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
+		query = fmt.Sprintf(
+			"SELECT %s FROM %s ORDER BY %s ASC LIMIT $1",
+			strings.Join(columns, ", "),
+			tableName,
+			pkColumn,
+		)
+		args = []any{limit}
+	} else {
+		// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
+		query = fmt.Sprintf(
+			"SELECT %s FROM %s WHERE %s > $1 ORDER BY %s ASC LIMIT $2",
+			strings.Join(columns, ", "),
+			tableName,
+			pkColumn,
+			pkColumn,
+		)
+		args = []any{lastCursor, limit}
+	}
+
+	rows, err := p.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch historical records from table '%s': %w", tableName, err)
 	}
