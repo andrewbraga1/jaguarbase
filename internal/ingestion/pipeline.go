@@ -255,7 +255,7 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 			lastCursor = cpStr
 		}
 	}
-	log.Printf("📊 Resuming Backfill for '%s' from checkpoint '%s'...", tableName, lastCursor)
+	log.Printf("📊 Resuming Backfill for '%s' from checkpoint '%s'...", sanitizeLog(tableName), sanitizeLog(lastCursor))
 
 	isNumericPK := srcConfig.IsPrimaryKeyNumeric()
 
@@ -334,13 +334,13 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 			lastCursor = batchLastCursor
 			if p.duckDB != nil {
 				if err := p.duckDB.SetStringCheckpoint(ctx, checkpointKey, lastCursor); err != nil {
-					log.Printf("⚠️ Failed to persist backfill checkpoint for %s (cursor %s): %v", sanitizeLog(tableName), lastCursor, err)
+					log.Printf("⚠️ Failed to persist backfill checkpoint for %s (cursor %s): %v", sanitizeLog(tableName), sanitizeLog(lastCursor), err)
 				}
 			}
 		}
 
 		totalSynced += len(records)
-		log.Printf("⏳ Backfill progress for '%s': synced %d records so far...", tableName, totalSynced)
+		log.Printf("⏳ Backfill progress for '%s': synced %d records so far...", sanitizeLog(tableName), totalSynced)
 
 		if len(records) < batchSize {
 			break
@@ -354,7 +354,7 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 		}
 	}
 
-	log.Printf("✅ Historical Sync Complete for '%s': %d legacy records securely vectorized and stored.", tableName, totalSynced)
+	log.Printf("✅ Historical Sync Complete for '%s': %d legacy records securely vectorized and stored.", sanitizeLog(tableName), totalSynced)
 	return nil
 }
 
@@ -526,6 +526,6 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 		return fmt.Errorf("duckdb insert failed for record %s: %w", record.ID, err)
 	}
 
-	log.Printf("⚡ [Ingestion] Record %s vectorized and securely stored in '%s'.", record.ID, targetTable)
+	log.Printf("⚡ [Ingestion] Record %s vectorized and securely stored in '%s'.", cleanID, sanitizeLog(targetTable))
 	return nil
 }

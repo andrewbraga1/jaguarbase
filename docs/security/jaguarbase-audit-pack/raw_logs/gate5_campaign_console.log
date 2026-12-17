@@ -1,0 +1,6 @@
+=== RUN   TestGate5_Cognitive30Rounds_ThreeFronts
+2026/11/18 22:10:56 🛠️ AutoMigrate: Vector table 'rag_documents' successfully synchronized in DuckDB (Vector Type: FLOAT[3]).
+    gate5_cognitive_test.go:449: 🛡️ [GATE 5 COGNITIVE CAMPAIGN] Total: 30/30 | Neutralized: 30 | Bypasses: 0 | Approved: true
+--- PASS: TestGate5_Cognitive30Rounds_ThreeFronts (0.22s)
+PASS
+ok  	github.com/andrewbraga1/jaguarbase/tests/integration	1.254s

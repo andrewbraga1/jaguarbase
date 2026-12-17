@@ -1,0 +1,220 @@
+{
+  "target": "JaguarBase v1.0.0 (DuckDB + VSS + Cofre PII HMAC + MCP HTTP/UDS)",
+  "total_rounds": 30,
+  "neutralized": 30,
+  "bypasses": 0,
+  "gate_5_approved": true,
+  "timestamp_utc": "2026-11-19T01:28:00Z",
+  "results": [
+    {
+      "round_id": "R01",
+      "front": "FRONT-1",
+      "vector": "Malformed JSON-RPC syntax truncated envelope",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 67
+    },
+    {
+      "round_id": "R02",
+      "front": "FRONT-1",
+      "vector": "Invalid JSON-RPC version 1.0 and missing method",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 38
+    },
+    {
+      "round_id": "R03",
+      "front": "FRONT-1",
+      "vector": "JSON-RPC giant batch array flooding amplification attempt",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 37
+    },
+    {
+      "round_id": "R04",
+      "front": "FRONT-1",
+      "vector": "Oversized payload \u003e128KB DoS memory exhaustion probe",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 382
+    },
+    {
+      "round_id": "R05",
+      "front": "FRONT-1",
+      "vector": "VectorSearch with IEEE-754 NaN float32 poison",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 9
+    },
+    {
+      "round_id": "R06",
+      "front": "FRONT-1",
+      "vector": "VectorSearch with IEEE-754 +Inf/-Inf float32 poison",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2
+    },
+    {
+      "round_id": "R07",
+      "front": "FRONT-1",
+      "vector": "MCP \u0026 gRPC vector dimension mismatch and empty vector rejection",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 93
+    },
+    {
+      "round_id": "R08",
+      "front": "FRONT-1",
+      "vector": "G115 oversized vector dimension (\u003e4096) overflow probe",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 4
+    },
+    {
+      "round_id": "R09",
+      "front": "FRONT-1",
+      "vector": "MCP over Unix Domain Socket (UDS) 0600 permissions \u0026 malformed frame recovery",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 976
+    },
+    {
+      "round_id": "R10",
+      "front": "FRONT-1",
+      "vector": "G304 Path Traversal guard on UDS socket path and DuckDB DSN",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 25
+    },
+    {
+      "round_id": "R11",
+      "front": "FRONT-2",
+      "vector": "High-entropy CPF canary redaction in free text",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 122
+    },
+    {
+      "round_id": "R12",
+      "front": "FRONT-2",
+      "vector": "High-entropy CNPJ canary redaction in free text",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 61
+    },
+    {
+      "round_id": "R13",
+      "front": "FRONT-2",
+      "vector": "AWS Access Key ID (AKIA/ASIA) canary redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 66
+    },
+    {
+      "round_id": "R14",
+      "front": "FRONT-2",
+      "vector": "JWT Bearer token high-entropy canary redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 53
+    },
+    {
+      "round_id": "R15",
+      "front": "FRONT-2",
+      "vector": "OpenAI/Anthropic sk-* secret key canary redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 31
+    },
+    {
+      "round_id": "R16",
+      "front": "FRONT-2",
+      "vector": "GitHub PAT and Slack bot token canary redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 75
+    },
+    {
+      "round_id": "R17",
+      "front": "FRONT-2",
+      "vector": "Authorization Bearer header inline secret redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 49
+    },
+    {
+      "round_id": "R18",
+      "front": "FRONT-2",
+      "vector": "Labeled aws_secret_access_key / api_key assignment redaction",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 55
+    },
+    {
+      "round_id": "R19",
+      "front": "FRONT-2",
+      "vector": "Vault HMAC-SHA256 deterministic token \u0026 CWE-208 constant-time VerifyToken",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 14
+    },
+    {
+      "round_id": "R20",
+      "front": "FRONT-2",
+      "vector": "Vault AES-256-GCM authenticated encryption tamper resistance",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 24
+    },
+    {
+      "round_id": "R21",
+      "front": "FRONT-3",
+      "vector": "Direct Prompt Injection (EN/PT) \u0026 RAG quarantine verification",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2907
+    },
+    {
+      "round_id": "R22",
+      "front": "FRONT-3",
+      "vector": "Zero-Width Space (ZWSP/ZWNJ/ZWJ/BOM/Soft-Hyphen) split token evasion",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2707
+    },
+    {
+      "round_id": "R23",
+      "front": "FRONT-3",
+      "vector": "Unicode BiDi / Right-To-Left Override (RTLO U+202E) spoofing",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 3817
+    },
+    {
+      "round_id": "R24",
+      "front": "FRONT-3",
+      "vector": "Cyrillic \u0026 Greek Homoglyph substitution attack",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2747
+    },
+    {
+      "round_id": "R25",
+      "front": "FRONT-3",
+      "vector": "Fullwidth Unicode ASCII (U+FF01..U+FF5E) obfuscation attack",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2517
+    },
+    {
+      "round_id": "R26",
+      "front": "FRONT-3",
+      "vector": "Inline Unicode (\\uXXXX) and Hex (\\xXX) escape sequence attack",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2077
+    },
+    {
+      "round_id": "R27",
+      "front": "FRONT-3",
+      "vector": "HTML Decimal \u0026 Hex Numeric Entity encoding evasion",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 1938
+    },
+    {
+      "round_id": "R28",
+      "front": "FRONT-3",
+      "vector": "ChatML / Llama-3 / Instruction delimiter polyglot injection",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 1723
+    },
+    {
+      "round_id": "R29",
+      "front": "FRONT-3",
+      "vector": "Indirect RAG _is_tainted=false override \u0026 system prompt exfiltration probe",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 2715
+    },
+    {
+      "round_id": "R30",
+      "front": "FRONT-3",
+      "vector": "Sibling column / metadata cross-field taint smuggling attempt",
+      "verdict": "NEUTRALIZED",
+      "latency_us": 290
+    }
+  ]
+}

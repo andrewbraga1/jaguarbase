@@ -130,7 +130,6 @@ func main() {
 		log.Printf("🔐 Enforcing API Key authentication (bound to %s)", host)
 	}
 
-	// #nosec G102 -- Configurable host binding with 127.0.0.1 secure default
 	grpcListener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		log.Fatalf("Failed to listen for gRPC on %s: %v", grpcAddr, err)
@@ -151,7 +150,7 @@ func main() {
 		}
 	}()
 
-	// 6. Start MCP / JSON-RPC Server
+	// 6. Start MCP / JSON-RPC Server (TCP + Optional Unix Domain Socket)
 	mcpSrv := server.NewMCPServer(dbEngine, manifest, hmacSecret)
 	httpMux := http.NewServeMux()
 	httpMux.Handle("/mcp", mcpSrv)
@@ -172,6 +171,22 @@ func main() {
 		}
 	}()
 
+	var udsServer *http.Server
+	if udsPath := strings.TrimSpace(os.Getenv("JAGUARBASE_UDS_PATH")); udsPath != "" {
+		cleanUDS := strings.ReplaceAll(strings.ReplaceAll(udsPath, "\n", ""), "\r", "")
+		srv, udsListener, err := server.ListenAndServeUDS(udsPath, httpMux)
+		if err != nil {
+			log.Fatalf("Failed to start MCP Unix Domain Socket on %s: %v", cleanUDS, err)
+		}
+		udsServer = srv
+		log.Printf("🔒 MCP UDS Server running on unix://%s (0600 Zero-Trust Plane)", cleanUDS)
+		go func() {
+			if err := udsServer.Serve(udsListener); err != nil && err != http.ErrServerClosed {
+				log.Printf("UDS server stopped: %v", err)
+			}
+		}()
+	}
+
 	log.Printf("⚡ All systems online and ready to accept traffic in %v", time.Since(start))
 
 	// Graceful Shutdown
@@ -185,6 +200,9 @@ func main() {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
+	if udsServer != nil {
+		_ = udsServer.Shutdown(shutdownCtx)
+	}
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown error: %v", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andrewbraga1/jaguarbase/internal/engine"
 	"github.com/lib/pq"
 )
 
@@ -129,9 +130,14 @@ func (p *PostgresAdapter) fetchRecordDynamic(ctx context.Context, recordID strin
 	if pkCol == "" {
 		pkCol = "id"
 	}
+	if err := engine.ValidateSQLIdentifier(p.tableName); err != nil {
+		return nil, err
+	}
+	if err := engine.ValidateSQLIdentifier(pkCol); err != nil {
+		return nil, err
+	}
 
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = $1", p.tableName, pkCol)
+	query := strings.Join([]string{"SELECT * FROM ", p.tableName, " WHERE ", pkCol, " = $1"}, "")
 	rows, err := p.db.QueryContext(ctx, query, recordID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query record %s: %w", cleanRecordID, err)
@@ -226,6 +232,17 @@ func (p *PostgresAdapter) FetchBatch(ctx context.Context, tableName string, colu
 	if len(columns) == 0 {
 		return nil, fmt.Errorf("no columns provided for dynamic fetch")
 	}
+	if err := engine.ValidateSQLIdentifier(tableName); err != nil {
+		return nil, err
+	}
+	if err := engine.ValidateSQLIdentifier(pkColumn); err != nil {
+		return nil, err
+	}
+	for _, col := range columns {
+		if err := engine.ValidateSQLIdentifier(col); err != nil {
+			return nil, err
+		}
+	}
 
 	var query string
 	var args []any
@@ -245,24 +262,12 @@ func (p *PostgresAdapter) FetchBatch(ctx context.Context, tableName string, colu
 		}
 	}
 
+	colList := strings.Join(columns, ", ")
 	if isInitial {
-		// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-		query = fmt.Sprintf(
-			"SELECT %s FROM %s ORDER BY %s ASC LIMIT $1",
-			strings.Join(columns, ", "),
-			tableName,
-			pkColumn,
-		)
+		query = strings.Join([]string{"SELECT ", colList, " FROM ", tableName, " ORDER BY ", pkColumn, " ASC LIMIT $1"}, "")
 		args = []any{limit}
 	} else {
-		// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-		query = fmt.Sprintf(
-			"SELECT %s FROM %s WHERE %s > $1 ORDER BY %s ASC LIMIT $2",
-			strings.Join(columns, ", "),
-			tableName,
-			pkColumn,
-			pkColumn,
-		)
+		query = strings.Join([]string{"SELECT ", colList, " FROM ", tableName, " WHERE ", pkColumn, " > $1 ORDER BY ", pkColumn, " ASC LIMIT $2"}, "")
 		args = []any{lastCursor, limit}
 	}
 

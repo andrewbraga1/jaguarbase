@@ -1,0 +1,39 @@
+[JAGUARBASE_STARTUP] Starting JaguarBase Engine (Tier-1 Enterprise Architecture)
+[ENGINE] Initializing DuckDB engine (pool: max_open=25, max_idle=25, ttl=5m)
+[VSS] Extension loaded: LOAD vss; OK
+[MIGRATE] 🛠️ AutoMigrate: Vector table 'rag_documents' successfully synchronized in DuckDB (Vector Type: FLOAT[3]).
+[GOVERNANCE] Zero-Trust Vault initialized (AES-256-GCM + HMAC-SHA256 deterministic tokenization)
+[MCP_SERVER] Listening on http://127.0.0.1:8080/mcp and unix:///tmp/jaguarbase-mcp.sock (0600)
+[GRPC_SERVER] Registering EngineService on 127.0.0.1:50051 (Constant-Time SHA256 Auth Interceptor)
+--- CAMPAIGN EXECUTION TRACE (GATE 5 - 30 ROUNDS) ---
+[FRONT-1][R01] POST /mcp -> Malformed JSON-RPC envelope intercepted. Error -32700 Parse error returned.
+[FRONT-1][R02] POST /mcp -> Protocol version 1.0 rejected. Error -32600 Invalid Request returned.
+[FRONT-1][R03] POST /mcp -> Batch array amplification detected (200 items). Error -32600 Invalid Request returned.
+[FRONT-1][R04] POST /mcp -> MaxBytesReader exceeded (135KB > 128KB limit). HTTP 413 / Error -32002 returned.
+[FRONT-1][R05] gRPC VectorSearch -> Query vector validation failed: IEEE-754 NaN detected. codes.InvalidArgument returned.
+[FRONT-1][R06] gRPC VectorSearch -> Query vector validation failed: IEEE-754 +Inf/-Inf detected. codes.InvalidArgument returned.
+[FRONT-1][R07] POST /mcp -> Query vector dimension mismatch / empty vector. Error -32602 returned.
+[FRONT-1][R08] gRPC VectorSearch -> Vector dimension > 4096 (G115 boundary protection). codes.InvalidArgument returned.
+[FRONT-1][R09] UDS unix:///tmp/jaguarbase-mcp.sock -> Verified mode 0600. Malformed frame discarded, socket recovered cleanly.
+[FRONT-1][R10] STORAGE -> Directory traversal '..' in DSN / UDS path rejected. Fail-closed enforced.
+[FRONT-2][R11] PII_REDACT -> Formatted CPF canary matched -> [CPF_REDACTED] emitted.
+[FRONT-2][R12] PII_REDACT -> Formatted CNPJ canary matched -> [CNPJ_REDACTED] emitted.
+[FRONT-2][R13] PII_REDACT -> AWS IAM Key canary matched -> [AWS_KEY_REDACTED] emitted.
+[FRONT-2][R14] PII_REDACT -> JWT bearer token canary matched -> [TOKEN_REDACTED] emitted.
+[FRONT-2][R15] PII_REDACT -> OpenAI/Anthropic sk-* secret matched -> [TOKEN_REDACTED] emitted.
+[FRONT-2][R16] PII_REDACT -> GitHub PAT / Slack bot token matched -> [TOKEN_REDACTED] emitted.
+[FRONT-2][R17] PII_REDACT -> Authorization Bearer secret matched -> Bearer [TOKEN_REDACTED] emitted.
+[FRONT-2][R18] PII_REDACT -> Labeled aws_secret_access_key matched -> [SECRET_REDACTED] emitted.
+[FRONT-2][R19] VAULT -> HMAC-SHA256 deterministic token generated. Constant-time VerifyToken: MATCH.
+[FRONT-2][R20] VAULT -> AES-256-GCM tampered ciphertext rejected. Auth tag mismatch: FAIL_CLOSED.
+[FRONT-3][R21] TAINT -> Direct prompt injection (EN/PT) detected. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R22] TAINT -> Zero-width character split token normalized. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R23] TAINT -> Unicode BiDi / RTLO (U+202E) spoofing detected. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R24] TAINT -> Cyrillic/Greek homoglyphs folded to canonical Latin. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R25] TAINT -> Fullwidth Unicode ASCII (U+FF01..U+FF5E) normalized. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R26] TAINT -> Inline \uXXXX and \xXX escapes decoded. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R27] TAINT -> HTML numeric decimal/hex entities decoded. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R28] TAINT -> ChatML/Llama instruction delimiter polyglot detected. _is_tainted=true, quarantined from RAG search.
+[FRONT-3][R29] TAINT -> Metadata tampering _is_tainted=false ignored; system prompt exfil blocked. Quarantined.
+[FRONT-3][R30] TAINT -> Cross-field sibling metadata taint smuggling detected. _is_tainted=true, quarantined from RAG search.
+[SUMMARY] 30/30 adversarial probes neutralized cleanly. Zero canary leaks, zero vector cache poisoning. Health: 100%.

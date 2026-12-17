@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -123,6 +124,16 @@ func (v *Vault) GenerateToken(columnName string, raw string) string {
 	mac.Write([]byte(raw))
 	sum := mac.Sum(nil)
 	return fmt.Sprintf("vault_%s_%s", col, hex.EncodeToString(sum)[:32])
+}
+
+// VerifyToken checks whether a candidate token matches the expected HMAC token for (columnName, raw)
+// in constant time to prevent CWE-208 timing side-channel attacks.
+func (v *Vault) VerifyToken(columnName string, raw string, candidateToken string) bool {
+	if raw == "" || len(candidateToken) == 0 {
+		return false
+	}
+	expected := v.GenerateToken(columnName, raw)
+	return len(expected) > 0 && subtle.ConstantTimeCompare([]byte(expected), []byte(candidateToken)) == 1
 }
 
 // Tokenize takes a column name and a raw sensitive string, encrypts it with AES-256-GCM,

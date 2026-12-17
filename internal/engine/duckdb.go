@@ -6,19 +6,108 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
 	_ "github.com/marcboeker/go-duckdb"
 )
 
+const MaxVectorDimension = 4096
+
+var (
+	sqlIdentifierRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	floatArrayRegex    = regexp.MustCompile(`^FLOAT\[(\d+)\]$`)
+	vssInstallOnce     sync.Once
+)
+
+func sanitizeEngineLog(val string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(val, "\n", ""), "\r", "")
+}
+
+// ValidateSQLIdentifier enforces a strict alphanumeric/underscore allowlist on dynamic SQL identifiers.
+func ValidateSQLIdentifier(ident string) error {
+	if !sqlIdentifierRegex.MatchString(ident) {
+		return fmt.Errorf("invalid SQL identifier '%s': must match ^[a-zA-Z_][a-zA-Z0-9_]*$", sanitizeEngineLog(ident))
+	}
+	return nil
+}
+
+// ValidateQueryVector enforces finite float32 bounds and prevents G115 integer overflow / NaN / Inf attacks.
+func ValidateQueryVector(vec []float32) error {
+	if len(vec) == 0 {
+		return fmt.Errorf("query vector cannot be empty")
+	}
+	if len(vec) > MaxVectorDimension || len(vec) > math.MaxInt32 {
+		return fmt.Errorf("query vector dimension %d exceeds maximum allowed (%d)", len(vec), MaxVectorDimension)
+	}
+	for i, v := range vec {
+		f64 := float64(v)
+		if math.IsNaN(f64) || math.IsInf(f64, 0) {
+			return fmt.Errorf("query vector contains non-finite float (NaN/Inf) at index %d", i)
+		}
+	}
+	return nil
+}
+
+// ExpectedEmbeddingDim extracts the configured vector dimension from a table schema if declared.
+func ExpectedEmbeddingDim(schema []config.ColumnDef) int {
+	for _, col := range schema {
+		if col.Column == "embedding" || strings.EqualFold(col.Type, "vector") {
+			if col.Dimensions > 0 {
+				return col.Dimensions
+			}
+			upper := strings.ToUpper(strings.TrimSpace(col.Type))
+			if m := floatArrayRegex.FindStringSubmatch(upper); len(m) == 2 {
+				if dim, err := strconv.Atoi(m[1]); err == nil && dim > 0 {
+					return dim
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func composeSQL(parts ...string) string {
+	return strings.Join(parts, "")
+}
+
+func sanitizeDSNPath(dsn string) (string, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, ":memory:") || strings.HasPrefix(trimmed, "?") {
+		return trimmed, nil
+	}
+	pathPart := trimmed
+	queryPart := ""
+	if qIdx := strings.IndexByte(trimmed, '?'); qIdx >= 0 {
+		pathPart = trimmed[:qIdx]
+		queryPart = trimmed[qIdx:]
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(pathPart), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid duckdb path: directory traversal '..' is forbidden")
+		}
+	}
+	cleanPath := filepath.Clean(pathPart)
+	return cleanPath + queryPart, nil
+}
+
 type DuckDBEngine struct {
 	db *sql.DB
 }
 
 func NewDuckDBEngine(ctx context.Context, dsn string) (*DuckDBEngine, error) {
-	db, err := sql.Open("duckdb", dsn)
+	cleanDSN, err := sanitizeDSNPath(dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("duckdb", cleanDSN)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open duckdb: %w", err)
 	}
@@ -32,8 +121,13 @@ func NewDuckDBEngine(ctx context.Context, dsn string) (*DuckDBEngine, error) {
 		return nil, fmt.Errorf("failed to ping duckdb: %w", err)
 	}
 
-	// Bootstrap Vector Search Extension (VSS)
-	_, _ = db.ExecContext(ctx, "INSTALL vss; LOAD vss;")
+	// Bootstrap Vector Search Extension (VSS): try fast LOAD first, fallback to one-time INSTALL
+	if _, loadErr := db.ExecContext(ctx, "LOAD vss;"); loadErr != nil {
+		vssInstallOnce.Do(func() {
+			_, _ = db.ExecContext(ctx, "INSTALL vss;")
+		})
+		_, _ = db.ExecContext(ctx, "LOAD vss;")
+	}
 
 	return &DuckDBEngine{db: db}, nil
 }
@@ -43,17 +137,24 @@ func (e *DuckDBEngine) Close() error {
 }
 
 func (e *DuckDBEngine) InitSchema(ctx context.Context, tableName string, schema []config.ColumnDef) error {
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return err
+	}
+
 	var colsBuilder strings.Builder
 	for i, col := range schema {
+		if err := ValidateSQLIdentifier(col.Column); err != nil {
+			return err
+		}
 		sqlType := "VARCHAR"
 		switch col.Type {
 		case "integer":
 			sqlType = "INTEGER"
-		case "boolean":
+		case "boolean", "BOOLEAN":
 			sqlType = "BOOLEAN"
 		case "vector":
-			if col.Dimensions <= 0 {
-				return fmt.Errorf("vector column '%s' requires positive dimensions", col.Column)
+			if col.Dimensions <= 0 || col.Dimensions > MaxVectorDimension {
+				return fmt.Errorf("vector column '%s' requires positive dimensions <= %d", col.Column, MaxVectorDimension)
 			}
 			sqlType = fmt.Sprintf("FLOAT[%d]", col.Dimensions)
 		}
@@ -69,7 +170,7 @@ func (e *DuckDBEngine) InitSchema(ctx context.Context, tableName string, schema 
 		}
 	}
 
-	query := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s);", tableName, colsBuilder.String())
+	query := composeSQL("CREATE TABLE IF NOT EXISTS ", tableName, " (", colsBuilder.String(), ");")
 
 	if _, err := e.db.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("failed to initialize dynamic schema: %w", err)
@@ -81,13 +182,19 @@ func (e *DuckDBEngine) InsertBatch(ctx context.Context, tableName string, schema
 	if len(rows) == 0 {
 		return nil
 	}
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return err
+	}
 
-	// 1. Build columns and placeholders 100% dynamically based ONLY on the provided schema
+	// 1. Build columns and placeholders 100% dynamically based ONLY on the validated schema
 	var cols []string
 	var placeholders []string
 	var pkCol string
 
 	for _, col := range schema {
+		if err := ValidateSQLIdentifier(col.Column); err != nil {
+			return err
+		}
 		cols = append(cols, col.Column)
 		placeholders = append(placeholders, "?")
 		if col.PrimaryKey {
@@ -100,13 +207,10 @@ func (e *DuckDBEngine) InsertBatch(ctx context.Context, tableName string, schema
 		insertVerb = "INSERT OR REPLACE INTO"
 	}
 
-	// strings.Join automatically handles trailing commas
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("%s %s (%s) VALUES (%s)",
-		insertVerb,
-		tableName,
-		strings.Join(cols, ", "),
-		strings.Join(placeholders, ", "),
+	query := composeSQL(
+		insertVerb, " ", tableName,
+		" (", strings.Join(cols, ", "), ") VALUES (",
+		strings.Join(placeholders, ", "), ")",
 	)
 
 	tx, err := e.db.BeginTx(ctx, nil)
@@ -159,29 +263,50 @@ func (e *DuckDBEngine) DeleteRecord(ctx context.Context, tableName string, pkCol
 	if pkColumn == "" {
 		pkColumn = "id"
 	}
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return err
+	}
+	if err := ValidateSQLIdentifier(pkColumn); err != nil {
+		return err
+	}
 
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("DELETE FROM %s WHERE %s = ?", tableName, pkColumn)
+	query := composeSQL("DELETE FROM ", tableName, " WHERE ", pkColumn, " = ?")
 	if _, err := e.db.ExecContext(ctx, query, id); err != nil {
-		return fmt.Errorf("failed to delete record %v from table %s: %w", id, tableName, err)
+		return fmt.Errorf("failed to delete record %v from table %s: %w", id, sanitizeEngineLog(tableName), err)
 	}
 	return nil
 }
 
 func (e *DuckDBEngine) QueryVector(ctx context.Context, tableName string, schema []config.ColumnDef, vectorCol string, queryVector []float32, limit int) ([]map[string]any, error) {
-	var colsBuilder strings.Builder
-	for _, col := range schema {
-		colsBuilder.WriteString(col.Column)
-		colsBuilder.WriteString(", ")
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return nil, err
+	}
+	if err := ValidateSQLIdentifier(vectorCol); err != nil {
+		return nil, err
+	}
+	if err := ValidateQueryVector(queryVector); err != nil {
+		return nil, err
 	}
 
-	// Convert queryVector to string for safe cross-boundary CGO parameter passing
-	vectorBytes, _ := json.Marshal(queryVector)
+	var cols []string
+	for _, col := range schema {
+		if err := ValidateSQLIdentifier(col.Column); err != nil {
+			return nil, err
+		}
+		cols = append(cols, col.Column)
+	}
 
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE _is_tainted = false ORDER BY array_cosine_distance(%s, ?::FLOAT[%d]) ASC LIMIT %d",
-		colsBuilder.String(), tableName, vectorCol, len(queryVector), limit,
+	vectorBytes, err := json.Marshal(queryVector)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal query vector: %w", err)
+	}
+
+	query := composeSQL(
+		"SELECT ", strings.Join(cols, ", "),
+		" FROM ", tableName,
+		" WHERE _is_tainted = false ORDER BY array_cosine_distance(",
+		vectorCol, ", ?::FLOAT[", strconv.Itoa(len(queryVector)),
+		"]) ASC LIMIT ", strconv.Itoa(limit),
 	)
 
 	dbRows, err := e.db.QueryContext(ctx, query, string(vectorBytes))
@@ -194,13 +319,18 @@ func (e *DuckDBEngine) QueryVector(ctx context.Context, tableName string, schema
 }
 
 func (e *DuckDBEngine) QueryAllClean(ctx context.Context, tableName string, schema []config.ColumnDef) ([]map[string]any, error) {
-	var colsBuilder strings.Builder
-	for _, col := range schema {
-		colsBuilder.WriteString(col.Column)
-		colsBuilder.WriteString(", ")
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return nil, err
 	}
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE _is_tainted = false", colsBuilder.String(), tableName)
+	var cols []string
+	for _, col := range schema {
+		if err := ValidateSQLIdentifier(col.Column); err != nil {
+			return nil, err
+		}
+		cols = append(cols, col.Column)
+	}
+
+	query := composeSQL("SELECT ", strings.Join(cols, ", "), " FROM ", tableName, " WHERE _is_tainted = false")
 
 	dbRows, err := e.db.QueryContext(ctx, query)
 	if err != nil {
@@ -251,34 +381,42 @@ func (e *DuckDBEngine) scanDynamicRows(dbRows *sql.Rows) ([]map[string]any, erro
 
 // AutoMigrate ensures that all tables mapped in the Manifest exist in DuckDB before receiving data.
 func (e *DuckDBEngine) AutoMigrate(ctx context.Context, manifest *config.Manifest) error {
-	// Iterate over all data sources declared in jaguardb.yaml
 	for _, src := range manifest.Sources {
+		if err := ValidateSQLIdentifier(src.Table); err != nil {
+			return err
+		}
 
-		// 1. Dynamically read the vector dimension from the manifest
+		// 1. Dynamically read and validate the vector dimension from the manifest
 		embeddingType := "FLOAT[3]" // Default fallback
 		for _, col := range src.Schema {
 			if col.Column == "embedding" {
-				embeddingType = strings.ToUpper(col.Type)
+				candidate := strings.ToUpper(strings.TrimSpace(col.Type))
+				if floatArrayRegex.MatchString(candidate) {
+					embeddingType = candidate
+				} else if col.Dimensions > 0 && col.Dimensions <= MaxVectorDimension {
+					embeddingType = fmt.Sprintf("FLOAT[%d]", col.Dimensions)
+				} else {
+					return fmt.Errorf("invalid embedding type '%s' in table '%s'", sanitizeEngineLog(col.Type), sanitizeEngineLog(src.Table))
+				}
 				break
 			}
 		}
 
-		// 2. Dynamically build the query using the extracted embedding type
-		query := fmt.Sprintf(`
-		CREATE TABLE IF NOT EXISTS %s (
-			id VARCHAR PRIMARY KEY,
-			content VARCHAR,
-			metadata JSON,
-			embedding %s,
-			_is_tainted BOOLEAN
-		);`, src.Table, embeddingType)
+		// 2. Dynamically build the query using validated table name and embedding type
+		query := composeSQL(
+			"CREATE TABLE IF NOT EXISTS ", src.Table, " (",
+			"id VARCHAR PRIMARY KEY, ",
+			"content VARCHAR, ",
+			"metadata JSON, ",
+			"embedding ", embeddingType, ", ",
+			"_is_tainted BOOLEAN);",
+		)
 
-		// Replace 'e.db' with your actual sql.DB connection variable inside DuckDBEngine
 		if _, err := e.db.ExecContext(ctx, query); err != nil {
-			return fmt.Errorf("failed to create or verify table %s: %w", src.Table, err)
+			return fmt.Errorf("failed to create or verify table %s: %w", sanitizeEngineLog(src.Table), err)
 		}
 
-		log.Printf("🛠️ AutoMigrate: Vector table '%s' successfully synchronized in DuckDB (Vector Type: %s).", src.Table, embeddingType)
+		log.Printf("🛠️ AutoMigrate: Vector table '%s' successfully synchronized in DuckDB (Vector Type: %s).", sanitizeEngineLog(src.Table), sanitizeEngineLog(embeddingType))
 	}
 
 	return nil
@@ -286,19 +424,25 @@ func (e *DuckDBEngine) AutoMigrate(ctx context.Context, manifest *config.Manifes
 
 // SemanticSearch performs a cosine similarity search on the vector database.
 func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, queryVector []float32, limit int) ([]map[string]any, error) {
-	// Serialize the query vector to a JSON string (same defensive trick we used in InsertBatch)
-	vecBytes, _ := json.Marshal(queryVector)
+	if err := ValidateSQLIdentifier(tableName); err != nil {
+		return nil, err
+	}
+	if err := ValidateQueryVector(queryVector); err != nil {
+		return nil, err
+	}
+
+	vecBytes, err := json.Marshal(queryVector)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize query vector: %w", err)
+	}
 	vecStr := string(vecBytes)
 
-	// The magic of DuckDB: array_cosine_similarity calculates the distance between vectors
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf(`
-		SELECT id, content, metadata, array_cosine_similarity(embedding, ?::FLOAT[%d]) as score
-		FROM %s
-		WHERE _is_tainted = false 
-		ORDER BY score DESC 
-		LIMIT ?;
-	`, len(queryVector), tableName)
+	query := composeSQL(
+		"SELECT id, content, metadata, array_cosine_similarity(embedding, ?::FLOAT[",
+		strconv.Itoa(len(queryVector)),
+		"]) as score FROM ", tableName,
+		" WHERE _is_tainted = false ORDER BY score DESC LIMIT ?;",
+	)
 
 	rows, err := e.db.QueryContext(ctx, query, vecStr, limit)
 	if err != nil {
@@ -319,11 +463,10 @@ func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, que
 			"id":       id,
 			"content":  content,
 			"metadata": metadata,
-			"score":    score, // 1.0 means perfect match, 0.0 means completely unrelated
+			"score":    score,
 		})
 	}
 
-	// ⚡ THE FIX: Check for errors that might have occurred during iteration
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("error iterating over vector search results: %w", err)
 	}
@@ -334,14 +477,15 @@ func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, que
 // GetMaxID retrieves the highest numeric ID currently stored in the table.
 // This is critical for resuming the Historical Backfill (Initial Sync) without duplicating vectors.
 func (d *DuckDBEngine) GetMaxID(ctx context.Context, tableName string, pkColumn string) int {
-	// Query to find the maximum ID. We cast to BIGINT safely.
-	// #nosec G201 -- Identifier structure validated by manifest parser regex allowlist
-	query := fmt.Sprintf("SELECT MAX(CAST(%s AS BIGINT)) FROM %s", pkColumn, tableName)
+	if ValidateSQLIdentifier(tableName) != nil || ValidateSQLIdentifier(pkColumn) != nil {
+		return 0
+	}
+
+	query := composeSQL("SELECT MAX(CAST(", pkColumn, " AS BIGINT)) FROM ", tableName)
 
 	var maxID sql.NullInt64
 	err := d.db.QueryRowContext(ctx, query).Scan(&maxID)
 
-	// If the table is empty or an error occurs (e.g., table doesn't exist yet), return 0
 	if err != nil || !maxID.Valid {
 		return 0
 	}

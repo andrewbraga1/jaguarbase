@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 // UnaryAuthInterceptor returns a gRPC UnaryServerInterceptor that enforces API Key validation
 // if apiKey is configured. It checks 'authorization' (Bearer <token>) and 'x-api-key' metadata.
 func UnaryAuthInterceptor(apiKey []byte) grpc.UnaryServerInterceptor {
+	expectedDigest := sha256.Sum256(apiKey)
 	return func(
 		ctx context.Context,
 		req any,
@@ -38,17 +40,18 @@ func UnaryAuthInterceptor(apiKey []byte) grpc.UnaryServerInterceptor {
 			return nil, status.Error(codes.Unauthenticated, "missing request metadata")
 		}
 
-		var token string
+		var candidate string
 		if authHeaders := md.Get("authorization"); len(authHeaders) > 0 {
-			token = strings.TrimSpace(strings.TrimPrefix(authHeaders[0], "Bearer"))
+			candidate = strings.TrimSpace(strings.TrimPrefix(authHeaders[0], "Bearer"))
 		}
-		if token == "" {
+		if len(candidate) == 0 {
 			if apiHeaders := md.Get("x-api-key"); len(apiHeaders) > 0 {
-				token = strings.TrimSpace(apiHeaders[0])
+				candidate = strings.TrimSpace(apiHeaders[0])
 			}
 		}
 
-		if subtle.ConstantTimeCompare([]byte(token), apiKey) != 1 {
+		candidateDigest := sha256.Sum256([]byte(candidate))
+		if len(candidate) == 0 || subtle.ConstantTimeCompare(candidateDigest[:], expectedDigest[:]) != 1 {
 			return nil, status.Error(codes.Unauthenticated, "Unauthorized: invalid or missing API key")
 		}
 
@@ -77,22 +80,34 @@ func NewGRPCEngineServer(db *engine.DuckDBEngine, manifest *config.Manifest, sec
 func (s *GRPCEngineServer) VectorSearch(ctx context.Context, req *pb.VectorRequest) (*pb.VectorResponse, error) {
 	telemetry.IncQueries()
 
+	if req == nil || strings.TrimSpace(req.TableName) == "" {
+		return nil, status.Error(codes.InvalidArgument, "table_name is required")
+	}
+
+	if err := engine.ValidateQueryVector(req.QueryVector); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid query_vector: %v", err)
+	}
+
 	// 1. Locate the schema for the requested table
 	var tableSchema []config.ColumnDef
-	for _, source := range s.manifest.Sources {
-		if source.Table == req.TableName {
-			tableSchema = source.Schema
-			break
+	if s.manifest != nil {
+		for _, source := range s.manifest.Sources {
+			if source.Table == req.TableName {
+				tableSchema = source.Schema
+				break
+			}
 		}
 	}
 
 	if tableSchema == nil {
-		return nil, fmt.Errorf("table '%s' not found in manifest", req.TableName)
+		return nil, status.Errorf(codes.NotFound, "table '%s' not found in manifest", req.TableName)
 	}
 
-	// 2. Execute the Vector Search in DuckDB (assuming 'embedding' as the default vector column)
-	//records, err := s.db.QueryVector(ctx, req.TableName, tableSchema, "embedding", req.QueryVector, int(req.Limit))
-	// CÓDIGO CORRETO (Novo)
+	if expectedDim := engine.ExpectedEmbeddingDim(tableSchema); expectedDim > 0 && len(req.QueryVector) != expectedDim {
+		return nil, status.Errorf(codes.InvalidArgument, "query_vector dimension mismatch: got %d, expected %d", len(req.QueryVector), expectedDim)
+	}
+
+	// 2. Execute the Vector Search in DuckDB
 	const maxSearchLimit = 1000
 	limit := int(req.Limit)
 	if limit <= 0 || limit > maxSearchLimit {

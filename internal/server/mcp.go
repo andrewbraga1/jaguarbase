@@ -1,14 +1,20 @@
 package server
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
 	"github.com/andrewbraga1/jaguarbase/internal/engine"
@@ -59,9 +65,9 @@ type MCPServer struct {
 }
 
 func NewMCPServer(db *engine.DuckDBEngine, manifest *config.Manifest, secret []byte) *MCPServer {
-	limit := int32(manifest.Security.MCPInFlightLimit)
-	if limit <= 0 {
-		limit = 100
+	var limit int32 = 100
+	if manifest != nil && manifest.Security.MCPInFlightLimit > 0 {
+		limit = manifest.Security.MCPInFlightLimit
 	}
 
 	return &MCPServer{
@@ -73,6 +79,36 @@ func NewMCPServer(db *engine.DuckDBEngine, manifest *config.Manifest, secret []b
 	}
 }
 
+// ListenAndServeUDS binds an MCP HTTP/JSON-RPC server over a hardened Unix Domain Socket (0600).
+func ListenAndServeUDS(socketPath string, handler http.Handler) (*http.Server, net.Listener, error) {
+	if strings.TrimSpace(socketPath) == "" {
+		return nil, nil, fmt.Errorf("empty UDS socket path")
+	}
+	if strings.Contains(socketPath, "..") {
+		return nil, nil, fmt.Errorf("invalid UDS socket path: path traversal detected")
+	}
+	cleanSock := filepath.Clean(socketPath)
+	_ = os.Remove(cleanSock)
+
+	listener, err := net.Listen("unix", cleanSock)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to bind unix socket %s: %w", cleanSock, err)
+	}
+	if err := os.Chmod(cleanSock, 0600); err != nil {
+		_ = listener.Close()
+		return nil, nil, fmt.Errorf("failed to enforce 0600 permissions on unix socket %s: %w", cleanSock, err)
+	}
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return srv, listener, nil
+}
+
 // ServeHTTP implements the standard Go http.Handler interface.
 func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -82,11 +118,13 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 🔐 Optional Edge API Key Validation (active when JAGUARBASE_API_KEY is configured)
 	if len(s.apiKey) > 0 {
-		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
-		if token == "" {
-			token = r.Header.Get("X-API-Key")
+		candidate := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+		if len(candidate) == 0 {
+			candidate = strings.TrimSpace(r.Header.Get("X-API-Key"))
 		}
-		if subtle.ConstantTimeCompare([]byte(token), s.apiKey) != 1 {
+		expectedDigest := sha256.Sum256(s.apiKey)
+		candidateDigest := sha256.Sum256([]byte(candidate))
+		if len(candidate) == 0 || subtle.ConstantTimeCompare(candidateDigest[:], expectedDigest[:]) != 1 {
 			http.Error(w, `{"jsonrpc": "2.0", "error": {"code": -32001, "message": "Unauthorized: Invalid API Key"}}`, http.StatusUnauthorized)
 			return
 		}
@@ -105,8 +143,8 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	const maxPayloadBytes = 128 << 10
 	r.Body = http.MaxBytesReader(w, r.Body, maxPayloadBytes)
 
-	var req MCPRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			w.Header().Set("Content-Type", "application/json")
@@ -114,7 +152,28 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"jsonrpc": "2.0", "error": {"code": -32002, "message": "Payload limit exceeded (128 KB max)"}}`))
 			return
 		}
+		s.sendError(w, nil, -32700, "Parse error")
+		return
+	}
+
+	trimmedBody := bytes.TrimSpace(bodyBytes)
+	if len(trimmedBody) == 0 {
+		s.sendError(w, nil, -32700, "Parse error: empty body")
+		return
+	}
+	if trimmedBody[0] == '[' {
+		s.sendError(w, nil, -32600, "Invalid Request: batch arrays are disabled for DoS protection")
+		return
+	}
+
+	var req MCPRequest
+	if err := json.Unmarshal(trimmedBody, &req); err != nil {
 		s.sendError(w, req.ID, -32700, "Parse error")
+		return
+	}
+
+	if req.Jsonrpc != "2.0" || strings.TrimSpace(req.Method) == "" {
+		s.sendError(w, req.ID, -32600, "Invalid Request: jsonrpc version must be '2.0' and method is required")
 		return
 	}
 
@@ -239,17 +298,29 @@ func (s *MCPServer) handleToolsCall(w http.ResponseWriter, r *http.Request, req 
 
 	telemetry.IncQueries()
 
+	if err := engine.ValidateQueryVector(params.Arguments.QueryVector); err != nil {
+		s.sendError(w, req.ID, -32602, fmt.Sprintf("Invalid params: %v", err))
+		return
+	}
+
 	// 1. Locate schema
 	var tableSchema []config.ColumnDef
-	for _, source := range s.manifest.Sources {
-		if source.Table == params.Arguments.TableName {
-			tableSchema = source.Schema
-			break
+	if s.manifest != nil {
+		for _, source := range s.manifest.Sources {
+			if source.Table == params.Arguments.TableName {
+				tableSchema = source.Schema
+				break
+			}
 		}
 	}
 
 	if tableSchema == nil {
 		s.sendError(w, req.ID, -32602, fmt.Sprintf("Table '%s' not found in manifest", params.Arguments.TableName))
+		return
+	}
+
+	if expectedDim := engine.ExpectedEmbeddingDim(tableSchema); expectedDim > 0 && len(params.Arguments.QueryVector) != expectedDim {
+		s.sendError(w, req.ID, -32602, fmt.Sprintf("Invalid params: query_vector dimension mismatch (got %d, expected %d)", len(params.Arguments.QueryVector), expectedDim))
 		return
 	}
 
