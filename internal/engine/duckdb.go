@@ -18,7 +18,11 @@ import (
 	_ "github.com/marcboeker/go-duckdb"
 )
 
-const MaxVectorDimension = 4096
+const (
+	MaxVectorDimension     = 4096
+	DefaultVectorDimension = 3
+	DefaultVectorType      = "FLOAT[3]"
+)
 
 var (
 	sqlIdentifierRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -55,18 +59,65 @@ func ValidateQueryVector(vec []float32) error {
 	return nil
 }
 
+// IsVectorColumn reports whether a manifest column represents a float vector embedding.
+func IsVectorColumn(col config.ColumnDef) bool {
+	upper := strings.ToUpper(strings.TrimSpace(col.Type))
+	return col.Column == "embedding" || strings.EqualFold(col.Type, "vector") || floatArrayRegex.MatchString(upper)
+}
+
+// IsCoreColumn reports whether columnName is one of the canonical DuckDB governance columns.
+func IsCoreColumn(columnName string) bool {
+	switch columnName {
+	case "id", "content", "metadata", "embedding", "_is_tainted":
+		return true
+	default:
+		return false
+	}
+}
+
+// CoreColumnDefs returns the canonical governance columns present on every JaguarBase DuckDB table.
+func CoreColumnDefs(embeddingType string) []config.ColumnDef {
+	if strings.TrimSpace(embeddingType) == "" {
+		embeddingType = DefaultVectorType
+	}
+	return []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+		{Column: "content", Type: "VARCHAR"},
+		{Column: "metadata", Type: "JSON"},
+		{Column: "embedding", Type: embeddingType},
+		{Column: "_is_tainted", Type: "BOOLEAN"},
+	}
+}
+
+// ResolveEmbeddingType extracts and validates the DuckDB FLOAT[N] type from a table schema,
+// falling back to DefaultVectorType when no vector column is declared.
+func ResolveEmbeddingType(schema []config.ColumnDef) (string, error) {
+	for _, col := range schema {
+		if col.Column == "embedding" {
+			return resolveDuckDBColumnType(col)
+		}
+	}
+	for _, col := range schema {
+		if IsVectorColumn(col) {
+			return resolveDuckDBColumnType(col)
+		}
+	}
+	return DefaultVectorType, nil
+}
+
 // ExpectedEmbeddingDim extracts the configured vector dimension from a table schema if declared.
 func ExpectedEmbeddingDim(schema []config.ColumnDef) int {
 	for _, col := range schema {
-		if col.Column == "embedding" || strings.EqualFold(col.Type, "vector") {
-			if col.Dimensions > 0 {
-				return col.Dimensions
-			}
-			upper := strings.ToUpper(strings.TrimSpace(col.Type))
-			if m := floatArrayRegex.FindStringSubmatch(upper); len(m) == 2 {
-				if dim, err := strconv.Atoi(m[1]); err == nil && dim > 0 {
-					return dim
-				}
+		if !IsVectorColumn(col) {
+			continue
+		}
+		if col.Dimensions > 0 {
+			return col.Dimensions
+		}
+		upper := strings.ToUpper(strings.TrimSpace(col.Type))
+		if m := floatArrayRegex.FindStringSubmatch(upper); len(m) == 2 {
+			if dim, err := strconv.Atoi(m[1]); err == nil && dim > 0 {
+				return dim
 			}
 		}
 	}
@@ -136,6 +187,54 @@ func (e *DuckDBEngine) Close() error {
 	return e.db.Close()
 }
 
+func resolveDuckDBColumnType(col config.ColumnDef) (string, error) {
+	upper := strings.ToUpper(strings.TrimSpace(col.Type))
+	if IsVectorColumn(col) {
+		if m := floatArrayRegex.FindStringSubmatch(upper); len(m) == 2 {
+			dim, err := strconv.Atoi(m[1])
+			if err != nil || dim <= 0 || dim > MaxVectorDimension {
+				return "", fmt.Errorf("vector column '%s' requires positive dimensions <= %d", sanitizeEngineLog(col.Column), MaxVectorDimension)
+			}
+			return fmt.Sprintf("FLOAT[%d]", dim), nil
+		}
+		if col.Dimensions > 0 && col.Dimensions <= MaxVectorDimension {
+			return fmt.Sprintf("FLOAT[%d]", col.Dimensions), nil
+		}
+		return "", fmt.Errorf("invalid embedding type '%s' for column '%s'", sanitizeEngineLog(col.Type), sanitizeEngineLog(col.Column))
+	}
+
+	switch strings.ToLower(strings.TrimSpace(col.Type)) {
+	case "integer", "int", "int4", "serial":
+		return "INTEGER", nil
+	case "bigint", "int8", "bigserial":
+		return "BIGINT", nil
+	case "float", "float4", "real":
+		return "FLOAT", nil
+	case "double", "float8", "numeric", "decimal":
+		return "DOUBLE", nil
+	case "boolean", "bool":
+		return "BOOLEAN", nil
+	case "json", "jsonb":
+		return "JSON", nil
+	default:
+		return "VARCHAR", nil
+	}
+}
+
+func findVectorColumn(schema []config.ColumnDef) string {
+	for _, col := range schema {
+		if col.Column == "embedding" {
+			return col.Column
+		}
+	}
+	for _, col := range schema {
+		if IsVectorColumn(col) {
+			return col.Column
+		}
+	}
+	return "embedding"
+}
+
 func (e *DuckDBEngine) InitSchema(ctx context.Context, tableName string, schema []config.ColumnDef) error {
 	if err := ValidateSQLIdentifier(tableName); err != nil {
 		return err
@@ -146,17 +245,9 @@ func (e *DuckDBEngine) InitSchema(ctx context.Context, tableName string, schema 
 		if err := ValidateSQLIdentifier(col.Column); err != nil {
 			return err
 		}
-		sqlType := "VARCHAR"
-		switch col.Type {
-		case "integer":
-			sqlType = "INTEGER"
-		case "boolean", "BOOLEAN":
-			sqlType = "BOOLEAN"
-		case "vector":
-			if col.Dimensions <= 0 || col.Dimensions > MaxVectorDimension {
-				return fmt.Errorf("vector column '%s' requires positive dimensions <= %d", col.Column, MaxVectorDimension)
-			}
-			sqlType = fmt.Sprintf("FLOAT[%d]", col.Dimensions)
+		sqlType, err := resolveDuckDBColumnType(col)
+		if err != nil {
+			return err
 		}
 
 		colsBuilder.WriteString(col.Column)
@@ -239,11 +330,13 @@ func (e *DuckDBEngine) InsertBatch(ctx context.Context, tableName string, schema
 					val = string(b)
 				}
 			default:
-				// If the schema says it's a vector or FLOAT array, force serialization.
-				colTypeUpper := strings.ToUpper(col.Type)
-				if strings.Contains(colTypeUpper, "VECTOR") || strings.HasPrefix(colTypeUpper, "FLOAT[") {
-					if b, err := json.Marshal(val); err == nil {
-						val = string(b)
+				// If the schema says it's a vector, FLOAT array, or JSON column, serialize non-string values.
+				colTypeUpper := strings.ToUpper(strings.TrimSpace(col.Type))
+				if strings.Contains(colTypeUpper, "VECTOR") || strings.HasPrefix(colTypeUpper, "FLOAT[") || colTypeUpper == "JSON" || colTypeUpper == "JSONB" {
+					if _, isStr := val.(string); !isStr && val != nil {
+						if b, err := json.Marshal(val); err == nil {
+							val = string(b)
+						}
 					}
 				}
 			}
@@ -362,11 +455,24 @@ func (e *DuckDBEngine) scanDynamicRows(dbRows *sql.Rows) ([]map[string]any, erro
 
 		rowMap := make(map[string]any, len(columns))
 		for i, colName := range columns {
-			val := values[i]
-			if b, ok := val.([]byte); ok {
-				rowMap[colName] = string(b)
-			} else {
-				rowMap[colName] = val
+			switch v := values[i].(type) {
+			case []byte:
+				rowMap[colName] = string(v)
+			case float64:
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					rowMap[colName] = 0.0
+				} else {
+					rowMap[colName] = v
+				}
+			case float32:
+				f64 := float64(v)
+				if math.IsNaN(f64) || math.IsInf(f64, 0) {
+					rowMap[colName] = float32(0.0)
+				} else {
+					rowMap[colName] = v
+				}
+			default:
+				rowMap[colName] = v
 			}
 		}
 		cleanData = append(cleanData, rowMap)
@@ -379,56 +485,119 @@ func (e *DuckDBEngine) scanDynamicRows(dbRows *sql.Rows) ([]map[string]any, erro
 	return cleanData, nil
 }
 
-// AutoMigrate ensures that all tables mapped in the Manifest exist in DuckDB before receiving data.
+// AutoMigrate ensures that all tables mapped in the Manifest exist in DuckDB with both
+// unified governance columns and all schema-declared columns before receiving data.
 func (e *DuckDBEngine) AutoMigrate(ctx context.Context, manifest *config.Manifest) error {
+	type extraCol struct {
+		name     string
+		duckType string
+	}
+
 	for _, src := range manifest.Sources {
 		if err := ValidateSQLIdentifier(src.Table); err != nil {
 			return err
 		}
 
 		// 1. Dynamically read and validate the vector dimension from the manifest
-		embeddingType := "FLOAT[3]" // Default fallback
-		for _, col := range src.Schema {
-			if col.Column == "embedding" {
-				candidate := strings.ToUpper(strings.TrimSpace(col.Type))
-				if floatArrayRegex.MatchString(candidate) {
-					embeddingType = candidate
-				} else if col.Dimensions > 0 && col.Dimensions <= MaxVectorDimension {
-					embeddingType = fmt.Sprintf("FLOAT[%d]", col.Dimensions)
-				} else {
-					return fmt.Errorf("invalid embedding type '%s' in table '%s'", sanitizeEngineLog(col.Type), sanitizeEngineLog(src.Table))
-				}
-				break
-			}
+		embeddingType, err := ResolveEmbeddingType(src.Schema)
+		if err != nil {
+			return fmt.Errorf("invalid embedding definition in table '%s': %w", sanitizeEngineLog(src.Table), err)
 		}
 
-		// 2. Dynamically build the query using validated table name and embedding type
+		// 2. Preserve unified governance columns and append any additional columns declared in the manifest schema
+		coreCols := CoreColumnDefs(embeddingType)
+		seen := make(map[string]bool, len(coreCols)+len(src.Schema))
+		colDefs := make([]string, 0, len(coreCols)+len(src.Schema))
+		for _, core := range coreCols {
+			seen[core.Column] = true
+			coreType, err := resolveDuckDBColumnType(core)
+			if err != nil {
+				return err
+			}
+			def := composeSQL(core.Column, " ", coreType)
+			if core.PrimaryKey {
+				def = composeSQL(def, " PRIMARY KEY")
+			}
+			colDefs = append(colDefs, def)
+		}
+		var extraCols []extraCol
+		for _, col := range src.Schema {
+			if err := ValidateSQLIdentifier(col.Column); err != nil {
+				return err
+			}
+			if seen[col.Column] {
+				continue
+			}
+			seen[col.Column] = true
+			duckType, err := resolveDuckDBColumnType(col)
+			if err != nil {
+				return err
+			}
+			colDefs = append(colDefs, composeSQL(col.Column, " ", duckType))
+			extraCols = append(extraCols, extraCol{name: col.Column, duckType: duckType})
+		}
+
+		// 3. Dynamically build the query using validated table name and column definitions
 		query := composeSQL(
 			"CREATE TABLE IF NOT EXISTS ", src.Table, " (",
-			"id VARCHAR PRIMARY KEY, ",
-			"content VARCHAR, ",
-			"metadata JSON, ",
-			"embedding ", embeddingType, ", ",
-			"_is_tainted BOOLEAN);",
+			strings.Join(colDefs, ", "),
+			");",
 		)
 
 		if _, err := e.db.ExecContext(ctx, query); err != nil {
 			return fmt.Errorf("failed to create or verify table %s: %w", sanitizeEngineLog(src.Table), err)
 		}
 
-		log.Printf("🛠️ AutoMigrate: Vector table '%s' successfully synchronized in DuckDB (Vector Type: %s).", sanitizeEngineLog(src.Table), sanitizeEngineLog(embeddingType))
+		// Ensure schema evolution on pre-existing DuckDB files adds newly declared manifest columns
+		for _, ec := range extraCols {
+			alterQuery := composeSQL("ALTER TABLE ", src.Table, " ADD COLUMN IF NOT EXISTS ", ec.name, " ", ec.duckType, ";")
+			if _, err := e.db.ExecContext(ctx, alterQuery); err != nil {
+				return fmt.Errorf("failed to synchronize column %s on table %s: %w", sanitizeEngineLog(ec.name), sanitizeEngineLog(src.Table), err)
+			}
+		}
+
+		log.Printf("🛠️ AutoMigrate: Vector table '%s' successfully synchronized in DuckDB (Vector Type: %s, Columns: %d).", sanitizeEngineLog(src.Table), sanitizeEngineLog(embeddingType), len(colDefs))
 	}
 
 	return nil
 }
 
-// SemanticSearch performs a cosine similarity search on the vector database.
+// SemanticSearch performs a cosine similarity search on the vector database using the core column set.
 func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, queryVector []float32, limit int) ([]map[string]any, error) {
+	return e.SemanticSearchWithSchema(ctx, tableName, nil, queryVector, limit)
+}
+
+// SemanticSearchWithSchema performs a cosine similarity search returning all columns declared in schema
+// (or the legacy id/content/metadata projection when schema is empty) plus score, always returning a non-nil slice.
+func (e *DuckDBEngine) SemanticSearchWithSchema(ctx context.Context, tableName string, schema []config.ColumnDef, queryVector []float32, limit int) ([]map[string]any, error) {
 	if err := ValidateSQLIdentifier(tableName); err != nil {
 		return nil, err
 	}
 	if err := ValidateQueryVector(queryVector); err != nil {
 		return nil, err
+	}
+
+	vectorCol := findVectorColumn(schema)
+	if err := ValidateSQLIdentifier(vectorCol); err != nil {
+		return nil, err
+	}
+
+	var selectCols []string
+	if len(schema) > 0 {
+		seen := make(map[string]bool, len(schema))
+		for _, col := range schema {
+			if err := ValidateSQLIdentifier(col.Column); err != nil {
+				return nil, err
+			}
+			if col.Column == "score" || seen[col.Column] {
+				continue
+			}
+			seen[col.Column] = true
+			selectCols = append(selectCols, col.Column)
+		}
+	}
+	if len(selectCols) == 0 {
+		selectCols = []string{"id", "content", "metadata"}
 	}
 
 	vecBytes, err := json.Marshal(queryVector)
@@ -438,7 +607,8 @@ func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, que
 	vecStr := string(vecBytes)
 
 	query := composeSQL(
-		"SELECT id, content, metadata, array_cosine_similarity(embedding, ?::FLOAT[",
+		"SELECT ", strings.Join(selectCols, ", "),
+		", array_cosine_similarity(", vectorCol, ", ?::FLOAT[",
 		strconv.Itoa(len(queryVector)),
 		"]) as score FROM ", tableName,
 		" WHERE _is_tainted = false ORDER BY score DESC LIMIT ?;",
@@ -450,28 +620,7 @@ func (e *DuckDBEngine) SemanticSearch(ctx context.Context, tableName string, que
 	}
 	defer rows.Close()
 
-	var results []map[string]any
-	for rows.Next() {
-		var id, content, metadata any
-		var score float64
-
-		if err := rows.Scan(&id, &content, &metadata, &score); err != nil {
-			return nil, fmt.Errorf("failed to scan row: %w", err)
-		}
-
-		results = append(results, map[string]any{
-			"id":       id,
-			"content":  content,
-			"metadata": metadata,
-			"score":    score,
-		})
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating over vector search results: %w", err)
-	}
-
-	return results, nil
+	return e.scanDynamicRows(rows)
 }
 
 // GetMaxID retrieves the highest numeric ID currently stored in the table.

@@ -145,4 +145,88 @@ sources:
 			t.Fatalf("Expected Fail-Closed error on oversized manifest, got nil")
 		}
 	})
+
+	t.Run("Parses and bounds security.mcp_max_payload_bytes", func(t *testing.T) {
+		customPayloadYAML := `
+version: "1.0"
+security:
+  mcp_in_flight_limit: 50
+  mcp_max_payload_bytes: 262144
+sources:
+  - name: "generic_src"
+    type: "postgres"
+    table: "records"
+    schema:
+      - column: "id"
+        type: "string"
+        primary_key: true
+`
+		tmp, _ := os.CreateTemp("", "payload_limit_*.yaml")
+		defer os.Remove(tmp.Name())
+		tmp.Write([]byte(customPayloadYAML))
+		tmp.Close()
+
+		m, err := config.LoadManifest(tmp.Name())
+		if err != nil {
+			t.Fatalf("Expected valid manifest with custom mcp_max_payload_bytes, got: %v", err)
+		}
+		if m.Security.MCPMaxPayloadBytes != 262144 {
+			t.Fatalf("Expected mcp_max_payload_bytes=262144, got %d", m.Security.MCPMaxPayloadBytes)
+		}
+
+		invalidPayloadYAML := `
+version: "1.0"
+security:
+  mcp_max_payload_bytes: 99999999
+sources:
+  - name: "generic_src"
+    type: "postgres"
+    table: "records"
+    schema:
+      - column: "id"
+        type: "string"
+        primary_key: true
+`
+		tmpBad, _ := os.CreateTemp("", "payload_limit_bad_*.yaml")
+		defer os.Remove(tmpBad.Name())
+		tmpBad.Write([]byte(invalidPayloadYAML))
+		tmpBad.Close()
+
+		if _, err := config.LoadManifest(tmpBad.Name()); err == nil {
+			t.Fatalf("Expected Fail-Closed error when mcp_max_payload_bytes exceeds ceiling")
+		}
+
+		negInFlightYAML := `
+version: "1.0"
+security:
+  mcp_in_flight_limit: -1
+sources:
+  - name: "generic_src"
+    type: "postgres"
+    table: "records"
+    schema:
+      - column: "id"
+        type: "string"
+        primary_key: true
+`
+		tmpNeg, _ := os.CreateTemp("", "inflight_neg_*.yaml")
+		defer os.Remove(tmpNeg.Name())
+		tmpNeg.Write([]byte(negInFlightYAML))
+		tmpNeg.Close()
+
+		if _, err := config.LoadManifest(tmpNeg.Name()); err == nil {
+			t.Fatalf("Expected Fail-Closed error when mcp_in_flight_limit is negative")
+		}
+
+		if _, ok := m.FindSource("records"); !ok {
+			t.Fatalf("Expected FindSource('records') to match")
+		}
+		if _, ok := m.FindSource("missing"); ok {
+			t.Fatalf("Expected FindSource('missing') to return false")
+		}
+		var nilManifest *config.Manifest
+		if _, ok := nilManifest.FindSource("records"); ok {
+			t.Fatalf("Expected nil Manifest.FindSource to return false safely")
+		}
+	})
 }

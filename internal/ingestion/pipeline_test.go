@@ -732,3 +732,84 @@ func TestPipeline_InTextPIIRedaction_JB05(t *testing.T) {
 		t.Errorf("Expected [CARD_REDACTED] in embedded text, got: %s", embedded)
 	}
 }
+
+func TestPipeline_SchemaDeclaredColumnsPersisted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	duckDB, err := engine.NewDuckDBEngine(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("failed to init duckdb: %v", err)
+	}
+	defer duckDB.Close()
+
+	schema := []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+		{Column: "vault_ref", Type: "VARCHAR", Governance: "pii_vault"},
+		{Column: "domain_code", Type: "VARCHAR"},
+		{Column: "notes", Type: "VARCHAR", Governance: "untrusted_input"},
+		{Column: "metadata", Type: "JSON"},
+		{Column: "embedding", Type: "FLOAT[3]"},
+		{Column: "_is_tainted", Type: "BOOLEAN"},
+	}
+
+	manifest := &config.Manifest{
+		Version: "1.0",
+		Sources: []config.SourceDef{
+			{
+				Name:          "custom_src",
+				Type:          "postgres",
+				Table:         "custom_records",
+				ContentColumn: "notes",
+				LLMModel:      "test-model",
+				Schema:        schema,
+			},
+		},
+	}
+
+	if err := duckDB.AutoMigrate(ctx, manifest); err != nil {
+		t.Fatalf("AutoMigrate failed: %v", err)
+	}
+
+	pipeline := NewPipeline(&mockSource{}, duckDB, manifest, &mockEmbedder{}, dynamic.NewProcessor(&mockVault{}, &mockScanner{}))
+
+	metaBytes, _ := json.Marshal(map[string]any{
+		"id":          "rec-42",
+		"vault_ref":   "sensitive-secret-value",
+		"domain_code": "AREA-7",
+		"notes":       "Normal summary with CPF 123.456.789-00",
+		"metadata":    map[string]any{"origin": "unit-test"},
+	})
+	rec := RawRecord{
+		ID:       "rec-42",
+		Table:    "custom_records",
+		Content:  "Normal summary with CPF 123.456.789-00",
+		Metadata: string(metaBytes),
+	}
+
+	if err := pipeline.processRecord(ctx, rec); err != nil {
+		t.Fatalf("processRecord failed: %v", err)
+	}
+
+	results, err := duckDB.SemanticSearchWithSchema(ctx, "custom_records", schema, []float32{0.1, 0.2, 0.3}, 5)
+	if err != nil {
+		t.Fatalf("SemanticSearchWithSchema failed: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("Expected 1 result, got %d", len(results))
+	}
+
+	row := results[0]
+	if row["vault_ref"] != "vault_token_vault_ref_masked" {
+		t.Errorf("Expected tokenized vault_ref, got %v", row["vault_ref"])
+	}
+	if row["domain_code"] != "AREA-7" {
+		t.Errorf("Expected domain_code 'AREA-7', got %v", row["domain_code"])
+	}
+	if notes, _ := row["notes"].(string); !strings.Contains(notes, "[CPF_REDACTED]") || strings.Contains(notes, "123.456.789-00") {
+		t.Errorf("Expected redacted notes column, got %v", row["notes"])
+	}
+	if metaStr := fmt.Sprintf("%v", row["metadata"]); !strings.Contains(metaStr, "unit-test") {
+		t.Errorf("Expected preserved metadata JSON containing 'unit-test', got %s", metaStr)
+	}
+}

@@ -358,17 +358,151 @@ func (p *Pipeline) performBackfill(ctx context.Context) error {
 	return nil
 }
 
+type resolvedSourceConfig struct {
+	schema        []config.ColumnDef
+	contentCol    string
+	pkCol         string
+	llmModel      string
+	embeddingType string
+}
+
+func (p *Pipeline) resolveTargetTable(record RawRecord) string {
+	if record.Table != "" {
+		return record.Table
+	}
+	if p.sourceDef.Table != "" {
+		return p.sourceDef.Table
+	}
+	if p.manifest != nil && len(p.manifest.Sources) > 0 {
+		return p.manifest.Sources[0].Table
+	}
+	return ""
+}
+
+func (p *Pipeline) resolveSourceConfig(targetTable string) (resolvedSourceConfig, error) {
+	cfg := resolvedSourceConfig{
+		contentCol: "content",
+		pkCol:      "id",
+		llmModel:   os.Getenv("LLM_MODEL"),
+	}
+
+	if src, ok := p.manifest.FindSource(targetTable); ok && len(src.Schema) > 0 {
+		cfg.schema = src.Schema
+		cfg.pkCol = src.GetPrimaryKeyColumn()
+		if src.ContentColumn != "" {
+			cfg.contentCol = src.ContentColumn
+		}
+		if src.LLMModel != "" {
+			cfg.llmModel = src.LLMModel
+		}
+	} else if len(p.sourceDef.Schema) > 0 {
+		cfg.schema = p.sourceDef.Schema
+		cfg.pkCol = p.sourceDef.GetPrimaryKeyColumn()
+		if p.sourceDef.ContentColumn != "" {
+			cfg.contentCol = p.sourceDef.ContentColumn
+		}
+		if p.sourceDef.LLMModel != "" {
+			cfg.llmModel = p.sourceDef.LLMModel
+		}
+	}
+
+	if len(cfg.schema) == 0 {
+		return cfg, fmt.Errorf("schema not found for target table '%s'", targetTable)
+	}
+
+	embType, err := engine.ResolveEmbeddingType(cfg.schema)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.embeddingType = embType
+	return cfg, nil
+}
+
+func buildSanitizedMetadata(safeMap map[string]any, pkColName, contentColName string, cleanID string) []byte {
+	metadataOut := make(map[string]any)
+	if existingMeta, ok := safeMap["metadata"]; ok && existingMeta != nil {
+		switch m := existingMeta.(type) {
+		case map[string]any:
+			for mk, mv := range m {
+				metadataOut[mk] = mv
+			}
+		case string:
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(m), &parsed); err == nil {
+				for mk, mv := range parsed {
+					metadataOut[mk] = mv
+				}
+			}
+		}
+	}
+	for k, v := range safeMap {
+		if !engine.IsCoreColumn(k) && k != pkColName && k != contentColName && v != nil {
+			metadataOut[k] = v
+		}
+	}
+
+	metadataBytes, err := json.Marshal(metadataOut)
+	if err != nil {
+		log.Printf("⚠️ [Ingestion Warning]: Failed to marshal sanitized metadata for record %s: %v", cleanID, err)
+		return []byte("{}")
+	}
+	return metadataBytes
+}
+
+func assembleStorageRecord(
+	recordID string,
+	safeMessage string,
+	pkColName string,
+	contentColName string,
+	embeddingType string,
+	metadataBytes []byte,
+	vector []float32,
+	safeMap map[string]any,
+	tableSchema []config.ColumnDef,
+) ([]config.ColumnDef, map[string]any) {
+	finalRecord := map[string]any{
+		"id":          recordID,
+		"content":     safeMessage,
+		"metadata":    string(metadataBytes),
+		"embedding":   vector,
+		"_is_tainted": safeMap["_is_tainted"],
+	}
+
+	targetSchemaDef := engine.CoreColumnDefs(embeddingType)
+	seenCols := make(map[string]bool, len(targetSchemaDef)+len(tableSchema))
+	for _, core := range targetSchemaDef {
+		seenCols[core.Column] = true
+	}
+
+	for _, col := range tableSchema {
+		if seenCols[col.Column] {
+			continue
+		}
+		seenCols[col.Column] = true
+		colCopy := col
+		colCopy.PrimaryKey = false // id is the canonical DuckDB primary key
+		targetSchemaDef = append(targetSchemaDef, colCopy)
+
+		switch {
+		case col.Column == contentColName:
+			finalRecord[col.Column] = safeMessage
+		case col.Column == pkColName:
+			if val, exists := safeMap[col.Column]; exists && val != nil {
+				finalRecord[col.Column] = val
+			} else {
+				finalRecord[col.Column] = recordID
+			}
+		default:
+			finalRecord[col.Column] = safeMap[col.Column]
+		}
+	}
+	return targetSchemaDef, finalRecord
+}
+
 // processRecord handles the end-to-end flow for a single record: schema resolution,
 // governance enforcement, in-text PII redaction, embedding generation, and dynamic storage.
 func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
-	targetTable := record.Table
-	if targetTable == "" {
-		if p.sourceDef.Table != "" {
-			targetTable = p.sourceDef.Table
-		} else if p.manifest != nil && len(p.manifest.Sources) > 0 {
-			targetTable = p.manifest.Sources[0].Table
-		}
-	}
+	targetTable := p.resolveTargetTable(record)
 
 	// 0. Handle Deletion / Tombstone event (JB-02 / JB-03)
 	if record.IsDeleted {
@@ -381,49 +515,9 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	}
 
 	// 1. Resolve table schema and configurations from the Manifest
-	var tableSchema []config.ColumnDef
-	llmModel := os.Getenv("LLM_MODEL")
-	embeddingType := "FLOAT[3]" // Fallback dimension
-	contentColName := "content" // Fallback content column
-
-	if p.manifest != nil {
-		for _, src := range p.manifest.Sources {
-			if src.Table == targetTable {
-				tableSchema = src.Schema
-				if src.ContentColumn != "" {
-					contentColName = src.ContentColumn
-				}
-				if src.LLMModel != "" {
-					llmModel = src.LLMModel
-				}
-				for _, col := range src.Schema {
-					if col.Column == "embedding" {
-						embeddingType = strings.ToUpper(col.Type)
-						break
-					}
-				}
-				break
-			}
-		}
-	}
-
-	if len(tableSchema) == 0 && len(p.sourceDef.Schema) > 0 {
-		tableSchema = p.sourceDef.Schema
-		if p.sourceDef.ContentColumn != "" {
-			contentColName = p.sourceDef.ContentColumn
-		}
-	}
-
-	if len(tableSchema) == 0 {
-		return fmt.Errorf("schema not found for target table '%s'", targetTable)
-	}
-
-	pkColName := "id"
-	for _, col := range tableSchema {
-		if col.PrimaryKey {
-			pkColName = col.Column
-			break
-		}
+	srcCfg, err := p.resolveSourceConfig(targetTable)
+	if err != nil {
+		return err
 	}
 
 	// 2. Prepare dynamic map for the Governance Processor
@@ -431,23 +525,20 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 	if err := json.Unmarshal([]byte(record.Metadata), &rawMap); err != nil {
 		log.Printf("⚠️ [Ingestion Warning]: Failed to parse metadata JSON for record %s: %v", sanitizeLog(record.ID), err)
 	}
-
-	// Ensure core fields are mapped to their canonical schema definitions
 	if record.ID != "" {
-		rawMap[pkColName] = record.ID
-		rawMap["id"] = record.ID
+		rawMap[srcCfg.pkCol] = record.ID
 	}
 	if record.Content != "" {
-		rawMap[contentColName] = record.Content
+		rawMap[srcCfg.contentCol] = record.Content
 		rawMap["content"] = record.Content
-	} else if val, ok := rawMap[contentColName].(string); ok {
+	} else if val, ok := rawMap[srcCfg.contentCol].(string); ok {
 		record.Content = val
 		rawMap["content"] = val
 	}
 	rawMap["id"] = record.ID
 
 	// 3. ZERO-TRUST GOVERNANCE: Apply PII Masking and Taint Check dynamically
-	safeMap, err := p.processor.ProcessRow(ctx, rawMap, tableSchema)
+	safeMap, err := p.processor.ProcessRow(ctx, rawMap, srcCfg.schema)
 	if err != nil {
 		log.Printf("❌ [Governance Error]: Record %s rejected by Fail-Closed rules: %v", sanitizeLog(record.ID), err)
 		return fmt.Errorf("governance failure for record %s: %w", record.ID, err)
@@ -455,72 +546,54 @@ func (p *Pipeline) processRecord(ctx context.Context, record RawRecord) error {
 
 	// 4. Prepare the sanitized string for vectorization (Fail-Closed: never fall back to raw uninspected content)
 	var contentToVectorize string
-	if safeContent, ok := safeMap[contentColName].(string); ok && safeContent != "" {
+	if safeContent, ok := safeMap[srcCfg.contentCol].(string); ok && safeContent != "" {
 		contentToVectorize = safeContent
 	} else if safeContent, ok := safeMap["content"].(string); ok && safeContent != "" {
 		contentToVectorize = safeContent
 	} else {
-		return fmt.Errorf("fail-closed: content column '%s' missing or empty in governance output for record %s", contentColName, record.ID)
+		return fmt.Errorf("fail-closed: content column '%s' missing or empty in governance output for record %s", srcCfg.contentCol, record.ID)
 	}
 
 	// JB-05: IN-TEXT PII SANITIZATION BEFORE VECTORIZATION
-	// Even in free-text columns, redact CPF, emails, cards, and phone numbers before sending to the embedder!
 	safeMessage := dynamic.SanitizeEntitiesInText(contentToVectorize)
 	safeMap["content"] = safeMessage
 
 	// 5. Generate Semantic Embeddings via Local LLM (Ollama)
-	cleanModel := sanitizeLog(llmModel)
+	cleanModel := sanitizeLog(srcCfg.llmModel)
 	cleanID := sanitizeLog(record.ID)
 	log.Printf("🧠 [Ollama] Generating %s embedding for record %s...", cleanModel, cleanID)
-	vector, err := p.embedder.Generate(ctx, safeMessage, llmModel)
+	vector, err := p.embedder.Generate(ctx, safeMessage, srcCfg.llmModel)
 	if err != nil {
 		log.Printf("❌ [Ollama Error]: Failed to generate embedding for record %s: %v", cleanID, err)
 		return fmt.Errorf("embedding generation failed for record %s: %w", record.ID, err)
 	}
 
-	// 6. Restructure metadata payload for storage (filtering out top-level schema columns)
-	metadataOut := make(map[string]any)
-	for k, v := range safeMap {
-		if k != "id" && k != pkColName && k != "content" && k != contentColName && k != "embedding" && k != "_is_tainted" && v != nil {
-			metadataOut[k] = v
-		}
-	}
-
-	metadataBytes, err := json.Marshal(metadataOut)
-	if err != nil {
-		log.Printf("⚠️ [Ingestion Warning]: Failed to marshal sanitized metadata for record %s: %v", cleanID, err)
-		metadataBytes = []byte("{}")
-	}
-
-	// 7. Assemble the final unified record map matching the DuckDB target schema
+	// 6. Restructure metadata payload and assemble target DuckDB record
+	metadataBytes := buildSanitizedMetadata(safeMap, srcCfg.pkCol, srcCfg.contentCol, cleanID)
 	recordID := record.ID
 	if recordID == "" && safeMap["id"] != nil {
 		recordID = fmt.Sprintf("%v", safeMap["id"])
 	}
-	if recordID == "" && safeMap[pkColName] != nil {
-		recordID = fmt.Sprintf("%v", safeMap[pkColName])
+	if recordID == "" && safeMap[srcCfg.pkCol] != nil {
+		recordID = fmt.Sprintf("%v", safeMap[srcCfg.pkCol])
 	}
 	if recordID == "" {
 		return fmt.Errorf("fail-closed: missing primary key ID for record in table '%s'", targetTable)
 	}
 
-	finalRecord := map[string]any{
-		"id":          recordID,
-		"content":     safeMessage,
-		"metadata":    string(metadataBytes),
-		"embedding":   vector,
-		"_is_tainted": safeMap["_is_tainted"],
-	}
+	targetSchemaDef, finalRecord := assembleStorageRecord(
+		recordID,
+		safeMessage,
+		srcCfg.pkCol,
+		srcCfg.contentCol,
+		srcCfg.embeddingType,
+		metadataBytes,
+		vector,
+		safeMap,
+		srcCfg.schema,
+	)
 
-	targetSchemaDef := []config.ColumnDef{
-		{Column: "id", Type: "VARCHAR", PrimaryKey: true},
-		{Column: "content", Type: "VARCHAR"},
-		{Column: "metadata", Type: "JSON"},
-		{Column: "embedding", Type: embeddingType},
-		{Column: "_is_tainted", Type: "BOOLEAN"},
-	}
-
-	// 8. Commit to Vector Storage (DuckDB with idempotent upsert)
+	// 7. Commit to Vector Storage (DuckDB with idempotent upsert)
 	if err := p.duckDB.InsertBatch(ctx, targetTable, targetSchemaDef, []map[string]any{finalRecord}); err != nil {
 		log.Printf("❌ [DuckDB Insert Error]: Failed to store record %s: %v", cleanID, err)
 		return fmt.Errorf("duckdb insert failed for record %s: %w", record.ID, err)

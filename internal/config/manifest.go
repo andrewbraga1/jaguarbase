@@ -16,6 +16,15 @@ var identifierRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 // MaxManifestSizeBytes defines the upper bound for manifest YAML files (1 MB).
 const MaxManifestSizeBytes = 1 << 20
 
+// DefaultMCPInFlightLimit defines the default concurrent MCP request cap when unset in manifest.
+const DefaultMCPInFlightLimit int32 = 100
+
+// DefaultMCPMaxPayloadBytes defines the default JSON-RPC payload cap (128 KB) when unset in manifest.
+const DefaultMCPMaxPayloadBytes = 128 << 10
+
+// MaxAllowedMCPPayloadBytes defines the hard safety ceiling for manifest-configured MCP payloads (4 MB).
+const MaxAllowedMCPPayloadBytes = 4 << 20
+
 // ColumnDef defines the governance rules and types for a specific column.
 type ColumnDef struct {
 	Column     string `yaml:"column"`
@@ -75,9 +84,23 @@ type Manifest struct {
 	Security SecurityDef `yaml:"security" json:"security"`
 }
 
+// FindSource returns the SourceDef matching tableName if declared in the manifest.
+func (m *Manifest) FindSource(tableName string) (SourceDef, bool) {
+	if m == nil {
+		return SourceDef{}, false
+	}
+	for _, src := range m.Sources {
+		if src.Table == tableName {
+			return src, true
+		}
+	}
+	return SourceDef{}, false
+}
+
 // SecurityDef defines Edge and API security parameters.
 type SecurityDef struct {
-	MCPInFlightLimit int32 `yaml:"mcp_in_flight_limit" json:"mcp_in_flight_limit"`
+	MCPInFlightLimit   int32 `yaml:"mcp_in_flight_limit" json:"mcp_in_flight_limit"`
+	MCPMaxPayloadBytes int64 `yaml:"mcp_max_payload_bytes,omitempty" json:"mcp_max_payload_bytes,omitempty"`
 }
 
 // LoadManifest reads and parses the YAML configuration file with bounded size protection.
@@ -110,6 +133,12 @@ func LoadManifest(path string) (*Manifest, error) {
 	}
 	if len(manifest.Sources) == 0 {
 		return nil, fmt.Errorf("invalid manifest: no sources defined")
+	}
+	if manifest.Security.MCPInFlightLimit < 0 {
+		return nil, fmt.Errorf("invalid manifest: security.mcp_in_flight_limit (%d) cannot be negative", manifest.Security.MCPInFlightLimit)
+	}
+	if manifest.Security.MCPMaxPayloadBytes < 0 || manifest.Security.MCPMaxPayloadBytes > MaxAllowedMCPPayloadBytes {
+		return nil, fmt.Errorf("invalid manifest: security.mcp_max_payload_bytes (%d) must be between 0 and %d", manifest.Security.MCPMaxPayloadBytes, MaxAllowedMCPPayloadBytes)
 	}
 
 	// Validate SQL identifier safety, content column existence, and primary keys (Fail-Closed)

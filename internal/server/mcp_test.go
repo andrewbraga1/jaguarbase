@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
 	"github.com/andrewbraga1/jaguarbase/internal/engine"
+	"github.com/andrewbraga1/jaguarbase/internal/security"
 	"github.com/andrewbraga1/jaguarbase/internal/server"
 )
 
@@ -347,5 +350,228 @@ func TestMCPServer_ConcurrentMaxBytesReaderRace(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestMCPServer_CustomPayloadLimit_UDSDir_And_SchemaProof(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dbEngine, err := engine.NewDuckDBEngine(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Failed to init DuckDB: %v", err)
+	}
+	defer dbEngine.Close()
+
+	schema := []config.ColumnDef{
+		{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+		{Column: "ref_token", Type: "VARCHAR"},
+		{Column: "category", Type: "VARCHAR"},
+		{Column: "notes", Type: "VARCHAR"},
+		{Column: "metadata", Type: "JSON"},
+		{Column: "embedding", Type: "FLOAT[4]"},
+		{Column: "_is_tainted", Type: "BOOLEAN"},
+	}
+
+	manifest := &config.Manifest{
+		Version: "1.0",
+		Security: config.SecurityDef{
+			MCPInFlightLimit:   50,
+			MCPMaxPayloadBytes: 262144, // 256 KB configured per-project
+		},
+		Sources: []config.SourceDef{{
+			Name:          "custom_items",
+			Type:          "postgres",
+			Table:         "custom_items",
+			ContentColumn: "notes",
+			Schema:        schema,
+		}},
+	}
+	if err := dbEngine.AutoMigrate(ctx, manifest); err != nil {
+		t.Fatalf("AutoMigrate failed: %v", err)
+	}
+
+	secret := []byte("custom-project-hmac-secret")
+	mcpSrv := server.NewMCPServer(dbEngine, manifest, secret)
+
+	// 1. Configurable 256KB payload limit: 200KB passes, 265KB is rejected with 413
+	t.Run("Honors manifest mcp_max_payload_bytes", func(t *testing.T) {
+		okPadding := strings.Repeat("A", 200*1024)
+		okBody := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + okPadding + `"}}`
+		reqOK := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(okBody))
+		reqOK.Header.Set("Content-Type", "application/json")
+		rrOK := httptest.NewRecorder()
+		mcpSrv.ServeHTTP(rrOK, reqOK)
+		if rrOK.Code != http.StatusOK {
+			t.Fatalf("Expected 200 OK for 200KB payload under 256KB limit, got %d: %s", rrOK.Code, rrOK.Body.String())
+		}
+
+		overPadding := strings.Repeat("B", 265*1024)
+		overBody := `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"pad":"` + overPadding + `"}}`
+		reqOver := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(overBody))
+		reqOver.Header.Set("Content-Type", "application/json")
+		rrOver := httptest.NewRecorder()
+		mcpSrv.ServeHTTP(rrOver, reqOver)
+		if rrOver.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rrOver.Body.String(), "-32002") {
+			t.Fatalf("Expected 413/-32002 for 265KB payload under 256KB limit, got %d: %s", rrOver.Code, rrOver.Body.String())
+		}
+	})
+
+	// 2. Empty table vector_search signs canonical "[]" and passes VerifyFrameProof
+	t.Run("Empty vector_search signs canonical empty JSON array", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vector_search","arguments":{"table_name":"custom_items","query_vector":[1,0,0,0],"limit":5}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		mcpSrv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("Expected 200 OK, got %d: %s", rr.Code, rr.Body.String())
+		}
+
+		var res struct {
+			Result struct {
+				StructuredContent struct {
+					Records      json.RawMessage `json:"records"`
+					HandoffProof string          `json:"handoff_proof"`
+				} `json:"structuredContent"`
+				HandoffProof string `json:"handoff_proof"`
+				IsError      bool   `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+			t.Fatalf("Failed to decode response: %v", err)
+		}
+		if res.Result.IsError {
+			t.Fatalf("Expected isError=false")
+		}
+		if string(res.Result.StructuredContent.Records) != "[]" {
+			t.Fatalf("Expected canonical '[]' records, got: %s", string(res.Result.StructuredContent.Records))
+		}
+		if !security.VerifyFrameProof(secret, []byte("[]"), res.Result.StructuredContent.HandoffProof) {
+			t.Fatalf("VerifyFrameProof failed for empty canonical array")
+		}
+	})
+
+	// 3. Populated table returns all schema-declared columns + valid VerifyFrameProof
+	t.Run("Populated vector_search returns schema columns and valid proof", func(t *testing.T) {
+		seed := []map[string]any{
+			{
+				"id":          "item-1",
+				"ref_token":   "vault_ref_token_deadbeef",
+				"category":    "alpha",
+				"notes":       "Valid record",
+				"metadata":    `{"env":"test"}`,
+				"embedding":   []float32{1, 0, 0, 0},
+				"_is_tainted": false,
+			},
+			{
+				"id":          "item-2",
+				"ref_token":   "vault_ref_token_bad",
+				"category":    "alpha",
+				"notes":       "Tainted record",
+				"metadata":    `{"env":"test"}`,
+				"embedding":   []float32{1, 0, 0, 0},
+				"_is_tainted": true,
+			},
+		}
+		if err := dbEngine.InsertBatch(ctx, "custom_items", schema, seed); err != nil {
+			t.Fatalf("InsertBatch failed: %v", err)
+		}
+
+		body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vector_search","arguments":{"table_name":"custom_items","query_vector":[1,0,0,0],"limit":5}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		mcpSrv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("Expected 200 OK, got %d: %s", rr.Code, rr.Body.String())
+		}
+
+		var res struct {
+			Result struct {
+				StructuredContent struct {
+					Records      json.RawMessage `json:"records"`
+					HandoffProof string          `json:"handoff_proof"`
+				} `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+			t.Fatalf("Failed to decode response: %v", err)
+		}
+
+		var records []map[string]any
+		if err := json.Unmarshal(res.Result.StructuredContent.Records, &records); err != nil {
+			t.Fatalf("Failed to decode records: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("Expected 1 clean record, got %d", len(records))
+		}
+		if records[0]["ref_token"] != "vault_ref_token_deadbeef" || records[0]["category"] != "alpha" || records[0]["notes"] != "Valid record" {
+			t.Fatalf("Expected schema columns in record, got: %+v", records[0])
+		}
+		if !security.VerifyFrameProof(secret, res.Result.StructuredContent.Records, res.Result.StructuredContent.HandoffProof) {
+			t.Fatalf("VerifyFrameProof failed on structuredContent.records")
+		}
+	})
+
+	// 4. ListenAndServeUDS auto-creates missing parent directory
+	t.Run("ListenAndServeUDS creates missing parent directory", func(t *testing.T) {
+		nestedSock := filepath.Join(t.TempDir(), "nested", "run", "jbase.sock")
+		udsSrv, udsLis, err := server.ListenAndServeUDS(nestedSock, mcpSrv)
+		if err != nil {
+			t.Fatalf("ListenAndServeUDS failed on nested non-existent directory: %v", err)
+		}
+		defer udsSrv.Close()
+		defer udsLis.Close()
+
+		info, err := os.Stat(nestedSock)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("Expected 0600 socket permissions, got err=%v perm=%v", err, info.Mode().Perm())
+		}
+	})
+}
+
+type stubVectorSearcher struct {
+	calledTable string
+	calledLimit int
+	results     []map[string]any
+}
+
+func (s *stubVectorSearcher) SemanticSearchWithSchema(_ context.Context, tableName string, _ []config.ColumnDef, _ []float32, limit int) ([]map[string]any, error) {
+	s.calledTable = tableName
+	s.calledLimit = limit
+	return s.results, nil
+}
+
+func TestMCPServer_AcceptsVectorSearcherInterface(t *testing.T) {
+	stub := &stubVectorSearcher{
+		results: []map[string]any{
+			{"id": "stub-1", "score": 0.99},
+		},
+	}
+	manifest := &config.Manifest{
+		Version: "1.0",
+		Sources: []config.SourceDef{{
+			Table: "stub_table",
+			Schema: []config.ColumnDef{
+				{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+				{Column: "embedding", Type: "FLOAT[3]"},
+			},
+		}},
+	}
+
+	srv := server.NewMCPServerWithAPIKey(stub, manifest, []byte("stub-secret"), []byte("explicit-api-key"))
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vector_search","arguments":{"table_name":"stub_table","query_vector":[1,0,0],"limit":5}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", "explicit-api-key")
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Expected 200 OK via VectorSearcher interface, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if stub.calledTable != "stub_table" || stub.calledLimit != 5 {
+		t.Fatalf("Unexpected VectorSearcher call args: table=%q limit=%d", stub.calledTable, stub.calledLimit)
+	}
 }
 

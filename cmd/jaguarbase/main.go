@@ -151,7 +151,7 @@ func main() {
 	}()
 
 	// 6. Start MCP / JSON-RPC Server (TCP + Optional Unix Domain Socket)
-	mcpSrv := server.NewMCPServer(dbEngine, manifest, hmacSecret)
+	mcpSrv := server.NewMCPServerWithAPIKey(dbEngine, manifest, hmacSecret, apiKey)
 	httpMux := http.NewServeMux()
 	httpMux.Handle("/mcp", mcpSrv)
 

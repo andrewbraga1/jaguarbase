@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -137,6 +138,99 @@ func TestDuckDBEngine_DynamicIntegration(t *testing.T) {
 		}
 		if records[0]["id"] != "doc-to-keep" {
 			t.Errorf("Expected remaining record to be 'doc-to-keep', got '%v'", records[0]["id"])
+		}
+	})
+
+	t.Run("AutoMigrate and SemanticSearchWithSchema preserve custom columns and canonical empty slice", func(t *testing.T) {
+		tableName := "custom_catalog"
+		schema := []config.ColumnDef{
+			{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+			{Column: "vault_ref", Type: "VARCHAR", Governance: "pii_vault"},
+			{Column: "domain_code", Type: "VARCHAR"},
+			{Column: "notes", Type: "VARCHAR", Governance: "untrusted_input"},
+			{Column: "metadata", Type: "JSON"},
+			{Column: "embedding", Type: "FLOAT[4]"},
+			{Column: "_is_tainted", Type: "BOOLEAN"},
+		}
+		manifest := &config.Manifest{
+			Version: "1.0",
+			Sources: []config.SourceDef{{
+				Name:          "custom_src",
+				Type:          "postgres",
+				Table:         tableName,
+				ContentColumn: "notes",
+				Schema:        schema,
+			}},
+		}
+
+		if err := dbEngine.AutoMigrate(ctx, manifest); err != nil {
+			t.Fatalf("AutoMigrate failed: %v", err)
+		}
+
+		// Empty result set must marshal to canonical JSON "[]", never "null"
+		emptyRows, err := dbEngine.SemanticSearchWithSchema(ctx, tableName, schema, []float32{1, 0, 0, 0}, 5)
+		if err != nil {
+			t.Fatalf("SemanticSearchWithSchema on empty table failed: %v", err)
+		}
+		if emptyRows == nil {
+			t.Fatalf("Expected non-nil empty slice, got nil")
+		}
+		rawEmpty, err := json.Marshal(emptyRows)
+		if err != nil || string(rawEmpty) != "[]" {
+			t.Fatalf("Expected canonical '[]' JSON for empty search, got '%s' (err: %v)", string(rawEmpty), err)
+		}
+
+		rows := []map[string]any{
+			{
+				"id":          "rec-1",
+				"vault_ref":   "vault_vault_ref_abcdef0123456789abcdef0123456789",
+				"domain_code": "D-01",
+				"notes":       "Clean item",
+				"metadata":    `{"source":"catalog"}`,
+				"embedding":   []float32{1.0, 0.0, 0.0, 0.0},
+				"_is_tainted": false,
+			},
+			{
+				"id":          "rec-2",
+				"vault_ref":   "vault_vault_ref_999",
+				"domain_code": "D-02",
+				"notes":       "Tainted item",
+				"metadata":    `{"source":"attacker"}`,
+				"embedding":   []float32{1.0, 0.0, 0.0, 0.0},
+				"_is_tainted": true,
+			},
+		}
+		if err := dbEngine.InsertBatch(ctx, tableName, schema, rows); err != nil {
+			t.Fatalf("InsertBatch failed: %v", err)
+		}
+
+		got, err := dbEngine.SemanticSearchWithSchema(ctx, tableName, schema, []float32{1, 0, 0, 0}, 5)
+		if err != nil {
+			t.Fatalf("SemanticSearchWithSchema failed: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("Expected 1 clean record, got %d", len(got))
+		}
+		if got[0]["vault_ref"] != "vault_vault_ref_abcdef0123456789abcdef0123456789" || got[0]["domain_code"] != "D-01" || got[0]["notes"] != "Clean item" {
+			t.Fatalf("Missing or mismatched custom columns in search result: %+v", got[0])
+		}
+		if _, hasScore := got[0]["score"]; !hasScore {
+			t.Fatalf("Expected 'score' in SemanticSearchWithSchema output: %+v", got[0])
+		}
+	})
+
+	t.Run("Custom-named FLOAT[N] vector column is recognized consistently", func(t *testing.T) {
+		schema := []config.ColumnDef{
+			{Column: "id", Type: "VARCHAR", PrimaryKey: true},
+			{Column: "feature_vec", Type: "FLOAT[4]"},
+			{Column: "_is_tainted", Type: "BOOLEAN"},
+		}
+		if dim := engine.ExpectedEmbeddingDim(schema); dim != 4 {
+			t.Fatalf("Expected ExpectedEmbeddingDim=4 for custom-named vector column, got %d", dim)
+		}
+		embType, err := engine.ResolveEmbeddingType(schema)
+		if err != nil || embType != "FLOAT[4]" {
+			t.Fatalf("Expected ResolveEmbeddingType='FLOAT[4]', got %q (err=%v)", embType, err)
 		}
 	})
 }

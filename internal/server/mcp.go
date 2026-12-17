@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -17,9 +18,13 @@ import (
 	"time"
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
-	"github.com/andrewbraga1/jaguarbase/internal/engine"
 	"github.com/andrewbraga1/jaguarbase/internal/security"
 	"github.com/andrewbraga1/jaguarbase/internal/telemetry"
+)
+
+const (
+	udsDirPerm    os.FileMode = 0750
+	udsSocketPerm os.FileMode = 0600
 )
 
 // MCPRequest represents a generic JSON-RPC 2.0 request.
@@ -56,26 +61,45 @@ type CallToolParams struct {
 }
 
 type MCPServer struct {
-	db              *engine.DuckDBEngine
+	db              VectorSearcher
 	manifest        *config.Manifest
 	hmacSecret      []byte
 	apiKey          []byte
 	inFlightCounter atomic.Int32
 	inFlightLimit   int32
+	maxPayloadBytes int64
 }
 
-func NewMCPServer(db *engine.DuckDBEngine, manifest *config.Manifest, secret []byte) *MCPServer {
-	var limit int32 = 100
-	if manifest != nil && manifest.Security.MCPInFlightLimit > 0 {
-		limit = manifest.Security.MCPInFlightLimit
+// NewMCPServer initializes an MCPServer, reading JAGUARBASE_API_KEY from the environment when unset explicitly.
+func NewMCPServer(db VectorSearcher, manifest *config.Manifest, secret []byte) *MCPServer {
+	return NewMCPServerWithAPIKey(db, manifest, secret, []byte(os.Getenv("JAGUARBASE_API_KEY")))
+}
+
+// NewMCPServerWithAPIKey initializes an MCPServer with an explicitly injected API key (12-Factor friendly).
+func NewMCPServerWithAPIKey(db VectorSearcher, manifest *config.Manifest, secret, apiKey []byte) *MCPServer {
+	limit := config.DefaultMCPInFlightLimit
+	maxPayload := int64(config.DefaultMCPMaxPayloadBytes)
+	if manifest != nil {
+		if manifest.Security.MCPInFlightLimit > 0 {
+			limit = manifest.Security.MCPInFlightLimit
+		}
+		if manifest.Security.MCPMaxPayloadBytes > 0 {
+			if manifest.Security.MCPMaxPayloadBytes <= config.MaxAllowedMCPPayloadBytes {
+				maxPayload = manifest.Security.MCPMaxPayloadBytes
+			} else {
+				log.Printf("⚠️ [Security] Clamping mcp_max_payload_bytes (%d) to hard ceiling (%d bytes)", manifest.Security.MCPMaxPayloadBytes, config.MaxAllowedMCPPayloadBytes)
+				maxPayload = config.MaxAllowedMCPPayloadBytes
+			}
+		}
 	}
 
 	return &MCPServer{
-		db:            db,
-		manifest:      manifest,
-		hmacSecret:    secret,
-		apiKey:        []byte(os.Getenv("JAGUARBASE_API_KEY")),
-		inFlightLimit: limit,
+		db:              db,
+		manifest:        manifest,
+		hmacSecret:      secret,
+		apiKey:          apiKey,
+		inFlightLimit:   limit,
+		maxPayloadBytes: maxPayload,
 	}
 }
 
@@ -88,13 +112,19 @@ func ListenAndServeUDS(socketPath string, handler http.Handler) (*http.Server, n
 		return nil, nil, fmt.Errorf("invalid UDS socket path: path traversal detected")
 	}
 	cleanSock := filepath.Clean(socketPath)
+	parentDir := filepath.Dir(cleanSock)
+	if parentDir != "" && parentDir != "." {
+		if err := os.MkdirAll(parentDir, udsDirPerm); err != nil {
+			return nil, nil, fmt.Errorf("failed to create UDS parent directory %s: %w", parentDir, err)
+		}
+	}
 	_ = os.Remove(cleanSock)
 
 	listener, err := net.Listen("unix", cleanSock)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to bind unix socket %s: %w", cleanSock, err)
 	}
-	if err := os.Chmod(cleanSock, 0600); err != nil {
+	if err := os.Chmod(cleanSock, udsSocketPerm); err != nil {
 		_ = listener.Close()
 		return nil, nil, fmt.Errorf("failed to enforce 0600 permissions on unix socket %s: %w", cleanSock, err)
 	}
@@ -139,9 +169,12 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce 128 KB max payload to protect JSON decoder memory under load
-	const maxPayloadBytes = 128 << 10
-	r.Body = http.MaxBytesReader(w, r.Body, maxPayloadBytes)
+	// Enforce configurable max payload (default 128 KB) to protect JSON decoder memory under load
+	maxPayload := s.maxPayloadBytes
+	if maxPayload <= 0 {
+		maxPayload = config.DefaultMCPMaxPayloadBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPayload)
 
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -149,7 +182,17 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &maxBytesErr) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			_, _ = w.Write([]byte(`{"jsonrpc": "2.0", "error": {"code": -32002, "message": "Payload limit exceeded (128 KB max)"}}`))
+			errBody, marshalErr := json.Marshal(MCPResponse{
+				Jsonrpc: "2.0",
+				Error: &RPCError{
+					Code:    -32002,
+					Message: fmt.Sprintf("Payload limit exceeded (%d bytes max)", maxPayload),
+				},
+			})
+			if marshalErr != nil {
+				errBody = []byte(`{"jsonrpc":"2.0","error":{"code":-32002,"message":"Payload limit exceeded"}}`)
+			}
+			_, _ = w.Write(errBody)
 			return
 		}
 		s.sendError(w, nil, -32700, "Parse error")
@@ -298,53 +341,29 @@ func (s *MCPServer) handleToolsCall(w http.ResponseWriter, r *http.Request, req 
 
 	telemetry.IncQueries()
 
-	if err := engine.ValidateQueryVector(params.Arguments.QueryVector); err != nil {
-		s.sendError(w, req.ID, -32602, fmt.Sprintf("Invalid params: %v", err))
-		return
-	}
-
-	// 1. Locate schema
-	var tableSchema []config.ColumnDef
-	if s.manifest != nil {
-		for _, source := range s.manifest.Sources {
-			if source.Table == params.Arguments.TableName {
-				tableSchema = source.Schema
-				break
-			}
-		}
-	}
-
-	if tableSchema == nil {
-		s.sendError(w, req.ID, -32602, fmt.Sprintf("Table '%s' not found in manifest", params.Arguments.TableName))
-		return
-	}
-
-	if expectedDim := engine.ExpectedEmbeddingDim(tableSchema); expectedDim > 0 && len(params.Arguments.QueryVector) != expectedDim {
-		s.sendError(w, req.ID, -32602, fmt.Sprintf("Invalid params: query_vector dimension mismatch (got %d, expected %d)", len(params.Arguments.QueryVector), expectedDim))
-		return
-	}
-
-	// 2. Validate limit and execute Vector Search
-	const maxSearchLimit = 1000
-	limit := params.Arguments.Limit
-	if limit <= 0 || limit > maxSearchLimit {
-		limit = 10
-	}
-
-	records, err := s.db.SemanticSearch(
-		// Safe Context Creation: Creates a secure context without redundancy
-		r.Context(), // Uses 'r' (*http.Request) passed to ServeHTTP
+	records, err := executeVectorSearch(
+		r.Context(),
+		s.db,
+		s.manifest,
 		params.Arguments.TableName,
 		params.Arguments.QueryVector,
-		limit,
+		params.Arguments.Limit,
 	)
 	if err != nil {
+		if errors.Is(err, ErrInvalidQueryParam) || errors.Is(err, ErrTableNotFound) {
+			s.sendError(w, req.ID, -32602, fmt.Sprintf("Invalid params: %v", err))
+			return
+		}
 		s.sendError(w, req.ID, -32000, fmt.Sprintf("Internal error: %v", err))
 		return
 	}
 
-	// 3. Generate HMAC Proof (Zero-Trust)
-	payloadBytes, _ := json.Marshal(records)
+	// 3. Generate HMAC Proof (Zero-Trust) over canonical JSON records array ([] when empty)
+	payloadBytes, err := json.Marshal(records)
+	if err != nil {
+		s.sendError(w, req.ID, -32000, fmt.Sprintf("Internal error: failed to serialize records: %v", err))
+		return
+	}
 	proof := security.GenerateFrameProof(s.hmacSecret, payloadBytes)
 
 	// 4. Send successful MCP Response compliant with official Content Block specification

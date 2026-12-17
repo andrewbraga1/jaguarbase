@@ -1,6 +1,7 @@
 version: "1.0"
 security:
   mcp_in_flight_limit: 50
+  mcp_max_payload_bytes: 131072
 sources:
   - name: "your_postgres_name"
     type: "postgres"

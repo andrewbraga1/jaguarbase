@@ -5,12 +5,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 
 	"github.com/andrewbraga1/jaguarbase/internal/config"
-	"github.com/andrewbraga1/jaguarbase/internal/engine"
 	"github.com/andrewbraga1/jaguarbase/internal/security"
 	"github.com/andrewbraga1/jaguarbase/internal/telemetry"
 	pb "github.com/andrewbraga1/jaguarbase/pkg/api/v1/pb"
@@ -62,13 +62,13 @@ func UnaryAuthInterceptor(apiKey []byte) grpc.UnaryServerInterceptor {
 // GRPCEngineServer implements the gRPC EngineService defined in protobuf.
 type GRPCEngineServer struct {
 	pb.UnimplementedEngineServiceServer
-	db         *engine.DuckDBEngine
+	db         VectorSearcher
 	manifest   *config.Manifest
 	hmacSecret []byte
 }
 
 // NewGRPCEngineServer initializes the gRPC layer.
-func NewGRPCEngineServer(db *engine.DuckDBEngine, manifest *config.Manifest, secret []byte) *GRPCEngineServer {
+func NewGRPCEngineServer(db VectorSearcher, manifest *config.Manifest, secret []byte) *GRPCEngineServer {
 	return &GRPCEngineServer{
 		db:         db,
 		manifest:   manifest,
@@ -84,38 +84,14 @@ func (s *GRPCEngineServer) VectorSearch(ctx context.Context, req *pb.VectorReque
 		return nil, status.Error(codes.InvalidArgument, "table_name is required")
 	}
 
-	if err := engine.ValidateQueryVector(req.QueryVector); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid query_vector: %v", err)
-	}
-
-	// 1. Locate the schema for the requested table
-	var tableSchema []config.ColumnDef
-	if s.manifest != nil {
-		for _, source := range s.manifest.Sources {
-			if source.Table == req.TableName {
-				tableSchema = source.Schema
-				break
-			}
-		}
-	}
-
-	if tableSchema == nil {
-		return nil, status.Errorf(codes.NotFound, "table '%s' not found in manifest", req.TableName)
-	}
-
-	if expectedDim := engine.ExpectedEmbeddingDim(tableSchema); expectedDim > 0 && len(req.QueryVector) != expectedDim {
-		return nil, status.Errorf(codes.InvalidArgument, "query_vector dimension mismatch: got %d, expected %d", len(req.QueryVector), expectedDim)
-	}
-
-	// 2. Execute the Vector Search in DuckDB
-	const maxSearchLimit = 1000
-	limit := int(req.Limit)
-	if limit <= 0 || limit > maxSearchLimit {
-		limit = 10
-	}
-
-	records, err := s.db.SemanticSearch(ctx, req.TableName, req.QueryVector, limit)
+	records, err := executeVectorSearch(ctx, s.db, s.manifest, req.TableName, req.QueryVector, int(req.Limit))
 	if err != nil {
+		if errors.Is(err, ErrInvalidQueryParam) {
+			return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+		}
+		if errors.Is(err, ErrTableNotFound) {
+			return nil, status.Errorf(codes.NotFound, "%v", err)
+		}
 		return nil, fmt.Errorf("vector search failed: %w", err)
 	}
 
