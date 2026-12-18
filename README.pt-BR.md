@@ -4,7 +4,7 @@
 
 ![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat&logo=go)
 ![DuckDB](https://img.shields.io/badge/DuckDB-Embedded-FFF000?style=flat)
-![Status](https://img.shields.io/badge/Status-Beta_/_v1.0.0-orange)
+![Status](https://img.shields.io/badge/Status-Beta_/_v1.1.0-orange)
 ![AppSec](https://img.shields.io/badge/AppSec-Zero_CVEs-brightgreen)
 ![Licença](https://img.shields.io/badge/Licen%C3%A7a-Apache_2.0-blue.svg)
 ![CI](https://github.com/andrewbraga1/jaguarbase/actions/workflows/ci.yml/badge.svg)
@@ -85,7 +85,7 @@ O JaguarBase passou por auditorias rigorosas de AppSec para garantir um build li
 
 ---
 
-## ⚠️ Estágio Atual e Limitações Conhecidas (Beta v1.0.0)
+## ⚠️ Estágio Atual e Limitações Conhecidas (Beta v1.1.0)
 
 Para manter total transparência e rigor de engenharia, a versão atual possui os seguintes limites de design:
 * **Ingestão de Eventos:** Baseada em PostgreSQL `LISTEN/NOTIFY` (com sincronização de prontidão do watcher para eliminar condições de corrida na inicialização) e carga histórica resiliente. Conectores adicionais via Replicação Lógica / tabela Outbox estão no roadmap.

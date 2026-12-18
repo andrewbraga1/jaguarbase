@@ -4,7 +4,7 @@
 
 ![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat&logo=go)
 ![DuckDB](https://img.shields.io/badge/DuckDB-Embedded-FFF000?style=flat)
-![Status](https://img.shields.io/badge/Status-Beta_/_v1.0.0-orange)
+![Status](https://img.shields.io/badge/Status-Beta_/_v1.1.0-orange)
 ![AppSec](https://img.shields.io/badge/AppSec-Zero_CVEs-brightgreen)
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 ![CI](https://github.com/andrewbraga1/jaguarbase/actions/workflows/ci.yml/badge.svg)
@@ -85,7 +85,7 @@ JaguarBase has undergone rigorous AppSec auditing to ensure a clean build and mi
 
 ---
 
-## ⚠️ Current Stage & Known Limitations (Beta v1.0.0)
+## ⚠️ Current Stage & Known Limitations (Beta v1.1.0)
 
 To maintain absolute engineering transparency, the current release has the following design boundaries:
 * **Event Ingestion:** Relies on PostgreSQL `LISTEN/NOTIFY` (with watcher readiness synchronization to prevent race conditions during startup) and durable batch backfilling. Additional CDC connectors via Postgres Logical Replication / Outbox table are on the roadmap.
