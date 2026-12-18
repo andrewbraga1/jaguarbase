@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -22,6 +23,52 @@ import (
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
 )
+
+const defaultRedisURL = "redis://localhost:6379"
+
+func startIngestionRuntime(
+	ctx context.Context,
+	dbEngine *engine.DuckDBEngine,
+	manifest *config.Manifest,
+	pluggedDSN string,
+	redisURL string,
+	llmHost string,
+) (func(), error) {
+	if strings.TrimSpace(pluggedDSN) == "" {
+		log.Println("⚠️ JAGUARBASE_DB_PLUGGED not set. Ingestion pipeline and Redis PII Vault bypassed (Query-Only Edge Mode).")
+		return func() {}, nil
+	}
+
+	if strings.TrimSpace(redisURL) == "" {
+		redisURL = defaultRedisURL
+	}
+
+	vault, err := governance.NewVault(ctx, redisURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to Redis Vault (strictly required when ingestion is active): %w", err)
+	}
+
+	scanner := governance.NewScanner()
+	processor := dynamic.NewProcessor(vault, scanner)
+	aiAdapter := ai.NewAiAdapter(llmHost)
+
+	if manifest != nil {
+		for _, src := range manifest.Sources {
+			cleanTable := strings.ReplaceAll(strings.ReplaceAll(src.Table, "\n", ""), "\r", "")
+			adapter, err := ingestion.NewAdapterForSource(pluggedDSN, src)
+			if err != nil {
+				log.Printf("⚠️ Warning: Failed to plug database adapter for table '%s': %v", cleanTable, err)
+				continue
+			}
+			pipeline := ingestion.NewPipelineForSource(adapter, dbEngine, manifest, src, aiAdapter, processor)
+			go pipeline.Start(ctx)
+		}
+	}
+
+	return func() {
+		_ = vault.Close()
+	}, nil
+}
 
 func main() {
 	start := time.Now() // ⏱️ Start cold start timer
@@ -58,42 +105,20 @@ func main() {
 
 	log.Printf("✅ Engine and Manifest loaded in %v", time.Since(start))
 
-	// --- PHASE 3: Initialize Zero-Trust Governance (Redis Vault & Taint Scanner) ---
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		redisURL = "redis://localhost:6379" // Container host
-	}
-
-	vault, err := governance.NewVault(ctx, redisURL)
+	// --- PHASE 3 & 4: Initialize Zero-Trust Governance & Agnostic Ingestion Pipelines (JB-04) ---
+	cleanupIngestion, err := startIngestionRuntime(
+		ctx,
+		dbEngine,
+		manifest,
+		os.Getenv("JAGUARBASE_DB_PLUGGED"),
+		os.Getenv("REDIS_URL"),
+		os.Getenv("LLM_API_URL"),
+	)
 	if err != nil {
-		log.Fatalf("❌ FATAL: Failed to connect to Redis Vault: %v", err)
+		log.Fatalf("❌ FATAL: %v", err)
 	}
-	defer vault.Close()
-
-	scanner := governance.NewScanner()
-	processor := dynamic.NewProcessor(vault, scanner)
-	// -------------------------------------------------------------------------------
-
-	// --- PHASE 4: Start Agnostic Ingestion Pipelines for All Declared Sources (JB-04) ---
-	pluggedDSN := os.Getenv("JAGUARBASE_DB_PLUGGED")
-	llmHost := os.Getenv("LLM_API_URL")
-	aiAdapter := ai.NewAiAdapter(llmHost)
-
-	if pluggedDSN == "" {
-		log.Println("⚠️ JAGUARBASE_DB_PLUGGED not set. Ingestion pipeline bypassed.")
-	} else {
-		for _, src := range manifest.Sources {
-			cleanTable := strings.ReplaceAll(strings.ReplaceAll(src.Table, "\n", ""), "\r", "")
-			adapter, err := ingestion.NewAdapterForSource(pluggedDSN, src)
-			if err != nil {
-				log.Printf("⚠️ Warning: Failed to plug database adapter for table '%s': %v", cleanTable, err)
-				continue
-			}
-			pipeline := ingestion.NewPipelineForSource(adapter, dbEngine, manifest, src, aiAdapter, processor)
-			go pipeline.Start(ctx)
-		}
-	}
-	// -----------------------------------------------------------------------------------
+	defer cleanupIngestion()
+	// --------------------------------------------------------------------------------------------
 
 	// Secret key for Zero-Trust Signature
 	hmacEnv := os.Getenv("JAGUARBASE_HMAC_SECRET")

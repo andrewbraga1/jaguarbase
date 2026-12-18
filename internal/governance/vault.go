@@ -36,11 +36,13 @@ func NewVault(ctx context.Context, redisURL string) (*Vault, error) {
 
 	client := redis.NewClient(opt)
 	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
 		return nil, fmt.Errorf("failed to connect to redis: %w", err)
 	}
 
 	secret := os.Getenv("JAGUARBASE_HMAC_SECRET")
 	if secret == "" {
+		_ = client.Close()
 		return nil, fmt.Errorf("JAGUARBASE_HMAC_SECRET environment variable is strictly required for Vault tokenization")
 	}
 
